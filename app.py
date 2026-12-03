@@ -12,6 +12,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from database import (
+    clear_attendance_logs,
     delete_student,
     get_attendance_logs,
     get_student,
@@ -26,7 +27,7 @@ from face_engine import FaceEngine
 from sheets_sync import sync_logs_to_google_sheet
 
 app = Flask(__name__)
-engine = FaceEngine(tolerance=0.5, max_width=480, confirm_frames=2)
+engine = FaceEngine(tolerance=0.40, max_width=480, confirm_frames=2)
 
 
 @app.get("/")
@@ -220,6 +221,15 @@ def api_log():
 def api_sessions():
     day = request.args.get("day", "").strip()
     return jsonify(sessions=list_sessions(day=day))
+
+
+@app.delete("/api/log")
+def api_clear_logs():
+    deleted = clear_attendance_logs()
+    with engine._lock:
+        engine._liveness_state.clear()
+        engine._streaks.clear()
+    return jsonify(ok=True, deleted=deleted)
 
 
 @app.get("/export")

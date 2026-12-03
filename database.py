@@ -170,3 +170,10 @@ def list_sessions(day: str = "") -> List[str]:
                 "SELECT DISTINCT session FROM attendance ORDER BY session ASC"
             ).fetchall()
     return [r["session"] for r in rows]
+
+
+def clear_attendance_logs() -> int:
+    """Xóa toàn bộ lịch sử điểm danh đã lưu. Trả về số bản ghi đã xóa."""
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM attendance")
+        return cur.rowcount

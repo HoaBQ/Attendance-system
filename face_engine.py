@@ -17,7 +17,7 @@ class FaceEngine:
 
     def __init__(
         self,
-        tolerance: float = 0.5,
+        tolerance: float = 0.40,
         max_width: int = 480,
         confirm_frames: int = 2,
     ) -> None:
@@ -169,7 +169,17 @@ class FaceEngine:
         best_dist = float(distances[best_idx])
         if best_dist <= self.tolerance:
             code, name = known_info[best_idx]
-            return code, name, round(best_dist, 3)
+            # Kiểm tra thêm trung bình 2 mẫu gần nhất của cùng sinh viên để tránh khớp nhầm bởi 1 góc ngoại lai
+            person_dists = sorted(
+                float(d) for d, (c, _) in zip(distances, known_info) if c == code
+            )
+            top2_avg = (
+                sum(person_dists[:2]) / 2.0
+                if len(person_dists) >= 2
+                else person_dists[0]
+            )
+            if top2_avg <= self.tolerance + 0.03:
+                return code, name, round(best_dist, 3)
         return None, "Unknown", round(best_dist, 3)
 
     @staticmethod

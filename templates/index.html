@@ -188,7 +188,7 @@
         <div class="card">
           <h2>Camera điểm danh trực tiếp</h2>
           <div class="video-wrap">
-            <video id="videoAttend" autoplay playsinline muted></video>
+            <video id="videoAttend" autoplay playsinline muted style="transform: scaleX(-1);"></video>
             <svg viewBox="0 0 320 240" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
               <defs>
                 <mask id="attendOvalMask">
@@ -217,7 +217,7 @@
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
             <h2 style="margin:0;">Đã điểm danh hôm nay (<span id="todayCount">0</span>)</h2>
-            <button class="btn btn-outline" style="padding:5px 12px;font-size:12px;" onclick="loadTodayLogs()">Làm mới</button>
+            <button class="btn btn-outline" style="padding:5px 12px;font-size:12px;" onclick="resetAttendanceLogs()">Làm mới</button>
           </div>
           <div style="max-height: 400px; overflow: auto;">
             <table>
@@ -420,7 +420,11 @@
       captureCanvas.width = w;
       captureCanvas.height = h;
       const ctx = captureCanvas.getContext("2d");
+      ctx.save();
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
       ctx.drawImage(videoEl, 0, 0, w, h);
+      ctx.restore();
       return captureCanvas.toDataURL("image/jpeg", 0.85);
     }
 
@@ -575,7 +579,7 @@
           <div style="border:${border};border-radius:8px;padding:5px;text-align:center;background:#f8fafc;">
             <div style="font-size:11px;font-weight:600;margin-bottom:4px;">${p.icon} ${p.label}</div>
             ${img
-              ? `<img src="${img}" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:6px;transform:scaleX(-1);" />`
+              ? `<img src="${img}" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:6px;" />`
               : `<div style="width:100%;aspect-ratio:4/3;background:#e2e8f0;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:18px;">${p.icon}</div>`
             }
             <div style="margin:3px 0;min-height:16px;">${infoHtml}</div>
@@ -755,6 +759,15 @@
       if (!confirm(`Xóa sinh viên ${code}?`)) return;
       await fetch(`/api/students/${encodeURIComponent(code)}`, { method: "DELETE" });
       loadStudents();
+    }
+
+    async function resetAttendanceLogs() {
+      if (!confirm("Xóa toàn bộ lịch sử điểm danh đã lưu?")) return;
+      const res = await fetch("/api/log", { method: "DELETE" });
+      if (res.ok) {
+        await loadTodayLogs();
+        showToast("Đã xóa toàn bộ lịch sử điểm danh!");
+      }
     }
 
     async function loadTodayLogs() {
