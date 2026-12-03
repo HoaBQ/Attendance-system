@@ -296,8 +296,10 @@
       <div class="card">
         <h2>Nhật ký điểm danh & Xuất báo cáo</h2>
         <div class="controls" style="margin-bottom: 14px;">
-          <input id="logDay" type="date" />
-          <input id="logSession" type="text" placeholder="Lọc theo buổi (bỏ trống = tất cả)" />
+          <input id="logDay" type="date" onchange="loadLogSessions().then(loadLogs)" />
+          <select id="logSession" onchange="loadLogs()">
+            <option value="">-- Tất cả các buổi --</option>
+          </select>
           <button class="btn" onclick="loadLogs()">Xem nhật ký</button>
           <button class="btn btn-success" onclick="downloadExcel()">Tải file Excel (.xlsx)</button>
         </div>
@@ -398,7 +400,7 @@
       document.getElementById("tab-" + name).classList.add("active");
       btn.classList.add("active");
       if (name === "register") loadStudents();
-      if (name === "logs") loadLogs();
+      if (name === "logs") loadLogSessions().then(loadLogs);
     }
 
     async function initCamera() {
@@ -764,6 +766,19 @@
       document.getElementById("todayTable").innerHTML = data.rows.map(r => `
         <tr><td>${r.code}</td><td>${r.name}</td><td>${r.session}</td><td>${r.time}</td></tr>
       `).join("");
+    }
+
+    async function loadLogSessions() {
+      const day = document.getElementById("logDay").value || todayStr();
+      const select = document.getElementById("logSession");
+      const prev = select.value;
+      const res = await fetch(`/api/sessions?day=${encodeURIComponent(day)}`);
+      const data = await res.json();
+      select.innerHTML = '<option value="">-- Tất cả các buổi --</option>' +
+        data.sessions.map(s => `<option value="${s}">${s}</option>`).join("");
+      if (data.sessions.includes(prev)) {
+        select.value = prev;
+      }
     }
 
     async function loadLogs() {

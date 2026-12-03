@@ -155,3 +155,18 @@ def get_attendance_logs(day: str, session: str = "") -> List[dict]:
                 (day,),
             ).fetchall()
     return [dict(r) for r in rows]
+
+
+def list_sessions(day: str = "") -> List[str]:
+    """Lấy danh sách các buổi học đã có dữ liệu điểm danh (tùy chọn lọc theo ngày)."""
+    with get_conn() as conn:
+        if day:
+            rows = conn.execute(
+                "SELECT DISTINCT session FROM attendance WHERE day = ? ORDER BY session ASC",
+                (day,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT DISTINCT session FROM attendance ORDER BY session ASC"
+            ).fetchall()
+    return [r["session"] for r in rows]

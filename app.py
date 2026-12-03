@@ -17,6 +17,7 @@ from database import (
     get_student,
     init_db,
     is_attendance_marked,
+    list_sessions,
     list_students,
     mark_attendance,
     upsert_student,
@@ -213,6 +214,12 @@ def api_log():
     session = request.args.get("session", "").strip()
     rows = get_attendance_logs(day=day, session=session)
     return jsonify(rows=rows)
+
+
+@app.get("/api/sessions")
+def api_sessions():
+    day = request.args.get("day", "").strip()
+    return jsonify(sessions=list_sessions(day=day))
 
 
 @app.get("/export")
