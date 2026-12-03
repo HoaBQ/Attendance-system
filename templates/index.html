@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Điểm danh sinh viên - Nhận dạng khuôn mặt</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --danger: #dc2626;
+      --success: #16a34a;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      background: #0f172a;
+      color: #fff;
+      padding: 14px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    header span { font-size: 13px; color: #94a3b8; }
+    .container { max-width: 1120px; margin: 20px auto; padding: 0 16px; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      padding: 10px 18px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .tab-btn.active {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 860px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    }
+    .card h2 { margin: 0 0 12px; font-size: 16px; }
+    .video-wrap {
+      position: relative;
+      width: 100%;
+      background: #000;
+      border-radius: 10px;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+    }
+    video, canvas.overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .controls {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-top: 12px;
+    }
+    input, select {
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    button.btn {
+      padding: 9px 16px;
+      border: none;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button.btn:hover { background: var(--primary-hover); }
+    button.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.btn-danger { background: var(--danger); }
+    button.btn-success { background: var(--success); }
+    button.btn-outline {
+      background: #fff;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .status-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      font-size: 13px;
+      min-height: 40px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { background: #f8fafc; font-weight: 600; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #dcfce7;
+      color: #166534;
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: #0f172a;
+      color: #fff;
+      padding: 12px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      display: none;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+      z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Hệ thống Điểm danh Khuôn mặt Sinh viên</h1>
+      <span>OpenCV (CLAHE) + face_recognition (dlib) + SQLite + Excel</span>
+    </div>
+    <span id="camStatus">Camera: Đang khởi tạo...</span>
+  </header>
+
+  <div class="container">
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('attend', this)">1. Điểm danh Webcam</button>
+      <button class="tab-btn" onclick="switchTab('register', this)">2. Đăng ký & Sinh viên</button>
+      <button class="tab-btn" onclick="switchTab('logs', this)">3. Nhật ký & Xuất Excel</button>
+      <button class="tab-btn" onclick="switchTab('pipeline', this)">4. Phân tích Pipeline (Ảnh & Video)</button>
+    </div>
+
+    <!-- TAB 1: ĐIỂM DANH -->
+    <section id="tab-attend" class="panel active">
+      <div class="grid">
+        <div class="card">
+          <h2>Camera điểm danh trực tiếp</h2>
+          <div class="video-wrap">
+            <video id="videoAttend" autoplay playsinline muted></video>
+            <svg viewBox="0 0 320 240" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
+              <defs>
+                <mask id="attendOvalMask">
+                  <rect width="320" height="240" fill="white" />
+                  <ellipse cx="160" cy="120" rx="76" ry="102" fill="black" />
+                </mask>
+              </defs>
+              <rect width="320" height="240" fill="rgba(15, 23, 42, 0.45)" mask="url(#attendOvalMask)" />
+              <ellipse id="attendOvalRing" cx="160" cy="120" rx="76" ry="102" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="5" style="transition: stroke 0.2s ease;" />
+            </svg>
+            <canvas id="overlayAttend" class="overlay"></canvas>
+          </div>
+          <div class="controls">
+            <input id="sessionInput" type="text" value="Buổi 1" placeholder="Tên buổi học / Môn học" onchange="loadTodayLogs()" />
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+              <input id="claheToggle" type="checkbox" checked /> Cân bằng sáng (CLAHE)
+            </label>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+              <input id="livenessToggle" type="checkbox" checked /> Chống giả mạo (Chớp mắt - EAR)
+            </label>
+            <button id="btnToggleAttend" class="btn" onclick="toggleAttend()">Bắt đầu điểm danh</button>
+          </div>
+          <div id="attendStatus" class="status-box">Nhấn "Bắt đầu điểm danh" để nhận dạng khuôn mặt tự động.</div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h2 style="margin:0;">Đã điểm danh hôm nay (<span id="todayCount">0</span>)</h2>
+            <button class="btn btn-outline" style="padding:5px 12px;font-size:12px;" onclick="loadTodayLogs()">Làm mới</button>
+          </div>
+          <div style="max-height: 400px; overflow: auto;">
+            <table>
+              <thead>
+                <tr><th>Mã SV</th><th>Họ tên</th><th>Buổi</th><th>Giờ</th></tr>
+              </thead>
+              <tbody id="todayTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: ĐĂNG KÝ & QUẢN LÝ SINH VIÊN -->
+    <section id="tab-register" class="panel">
+      <div class="grid">
+        <div class="card">
+          <h2>Đăng ký khuôn mặt (eKYC 5 góc)</h2>
+          <div class="video-wrap">
+            <video id="videoReg" autoplay playsinline muted style="transform: scaleX(-1);"></video>
+            <!-- Khung Oval + Vòng load màu xanh kiểu App Ngân hàng -->
+            <svg viewBox="0 0 320 240" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
+              <defs>
+                <mask id="ovalMask">
+                  <rect width="320" height="240" fill="white" />
+                  <ellipse cx="160" cy="120" rx="76" ry="102" fill="black" />
+                </mask>
+              </defs>
+              <rect width="320" height="240" fill="rgba(15, 23, 42, 0.58)" mask="url(#ovalMask)" />
+              <ellipse cx="160" cy="120" rx="76" ry="102" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="3" />
+              <ellipse
+                id="ovalProgress"
+                cx="160"
+                cy="120"
+                rx="76"
+                ry="102"
+                fill="none"
+                stroke="#22c55e"
+                stroke-width="5"
+                stroke-linecap="round"
+                stroke-dasharray="565"
+                stroke-dashoffset="565"
+                transform="rotate(-90 160 120)"
+                style="transition: stroke-dashoffset 0.2s linear;"
+              />
+            </svg>
+          </div>
+          <div id="poseGuide" class="status-box" style="background:#eff6ff;border-color:#bfdbfe;color:#1e3a8a;font-weight:600;text-align:center;">
+            Nhấn "Bắt đầu quét eKYC" và đưa khuôn mặt vào khung Oval
+          </div>
+          <div class="controls">
+            <input id="regCode" type="text" placeholder="Mã SV (vd: SV001)" style="width:120px;" />
+            <input id="regName" type="text" placeholder="Họ và tên" style="flex:1;min-width:130px;" />
+            <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
+              <input id="regOverwrite" type="checkbox" /> Ghi đè nếu trùng MSSV
+            </label>
+            <button id="btnEkyc" class="btn" onclick="toggleEkyc()">Bắt đầu quét eKYC</button>
+            <button id="btnSaveStudent" class="btn btn-success" onclick="saveStudent()" disabled>Lưu SV (0/5)</button>
+          </div>
+          <div id="poseGrid" style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:12px;"></div>
+          <div id="regStatus" class="status-box">Hệ thống tự động kiểm tra góc mặt, độ sáng, độ nét và load vòng xanh để chụp 5 góc.</div>
+        </div>
+
+        <div class="card">
+          <h2>Danh sách sinh viên đã đăng ký (<span id="studentCount">0</span>)</h2>
+          <div style="max-height: 420px; overflow: auto;">
+            <table>
+              <thead>
+                <tr><th>Mã SV</th><th>Họ tên</th><th>Số mẫu</th><th>Thao tác</th></tr>
+              </thead>
+              <tbody id="studentTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: NHẬT KÝ & XUẤT FILE -->
+    <section id="tab-logs" class="panel">
+      <div class="card">
+        <h2>Nhật ký điểm danh & Xuất báo cáo</h2>
+        <div class="controls" style="margin-bottom: 14px;">
+          <input id="logDay" type="date" />
+          <input id="logSession" type="text" placeholder="Lọc theo buổi (bỏ trống = tất cả)" />
+          <button class="btn" onclick="loadLogs()">Xem nhật ký</button>
+          <button class="btn btn-success" onclick="downloadExcel()">Tải file Excel (.xlsx)</button>
+        </div>
+
+        <div class="controls" style="margin-bottom: 14px; padding-top:10px; border-top:1px solid var(--border);">
+          <input id="sheetName" type="text" placeholder="Tên Google Sheet (tùy chọn mở rộng)" style="min-width:260px;" />
+          <button class="btn btn-outline" onclick="syncGoogleSheet()">Đồng bộ lên Google Sheets</button>
+        </div>
+
+        <div style="max-height: 420px; overflow: auto;">
+          <table>
+            <thead>
+              <tr><th>STT</th><th>Mã SV</th><th>Họ tên</th><th>Buổi học</th><th>Ngày</th><th>Giờ</th></tr>
+            </thead>
+            <tbody id="logTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: PHÂN TÍCH PIPELINE ẢNH & VIDEO -->
+    <section id="tab-pipeline" class="panel">
+      <div class="card" style="margin-bottom: 16px;">
+        <h2>Kiểm thử Ảnh tĩnh & Hiển thị các bước xử lý trung gian</h2>
+        <div class="controls">
+          <input id="imgUpload" type="file" accept="image/*" />
+          <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+            <input id="pipeDenoise" type="checkbox" checked /> Khử nhiễu Gaussian
+          </label>
+          <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+            <input id="pipeClahe" type="checkbox" checked /> Cân bằng sáng CLAHE
+          </label>
+          <button class="btn" onclick="inspectImage()">Chạy Pipeline Ảnh</button>
+        </div>
+        <div id="pipeStatus" class="status-box">Tải lên một ảnh để xem ảnh gốc, ảnh sau tiền xử lý, 68 điểm landmarks và kết quả nhận dạng.</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px;">
+          <div>
+            <div style="font-weight:600;font-size:13px;margin-bottom:6px;">Bước 1: Ảnh gốc</div>
+            <img id="stepOrig" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;" />
+          </div>
+          <div>
+            <div style="font-weight:600;font-size:13px;margin-bottom:6px;">Bước 2: Tiền xử lý (Gaussian + CLAHE)</div>
+            <img id="stepPrep" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;" />
+          </div>
+          <div>
+            <div style="font-weight:600;font-size:13px;margin-bottom:6px;">Bước 3: Detection + 68 Landmarks</div>
+            <img id="stepDetect" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;" />
+          </div>
+          <div>
+            <div style="font-weight:600;font-size:13px;margin-bottom:6px;">Bước 4: Kết quả Nhận dạng</div>
+            <img id="stepRecog" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Kiểm thử & Điểm danh từ Video tải lên</h2>
+        <div class="controls">
+          <input id="vidUpload" type="file" accept="video/*" />
+          <input id="vidSession" type="text" value="Buổi 1" placeholder="Tên buổi học" />
+          <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+            <input id="vidAutoMark" type="checkbox" checked /> Tự động ghi điểm danh
+          </label>
+          <button class="btn" onclick="inspectVideo()">Phân tích Video</button>
+        </div>
+        <div id="vidStatus" class="status-box">Chọn file video (.mp4, .avi...) để nhận dạng các sinh viên xuất hiện trong video.</div>
+        <div id="vidPreviews" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:12px;"></div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const videoAttend = document.getElementById("videoAttend");
+    const videoReg = document.getElementById("videoReg");
+    const overlayAttend = document.getElementById("overlayAttend");
+    const captureCanvas = document.createElement("canvas");
+
+    let stream = null;
+    let attending = false;
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+
+    function todayStr() {
+      const d = new Date();
+      return d.toISOString().slice(0, 10);
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + name).classList.add("active");
+      btn.classList.add("active");
+      if (name === "register") loadStudents();
+      if (name === "logs") loadLogs();
+    }
+
+    async function initCamera() {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+        videoAttend.srcObject = stream;
+        videoReg.srcObject = stream;
+        document.getElementById("camStatus").textContent = "Camera: Sẵn sàng";
+      } catch (err) {
+        document.getElementById("camStatus").textContent = "Camera: Lỗi quyền truy cập (" + err.message + ")";
+      }
+    }
+
+    function grabFrame(videoEl) {
+      const w = videoEl.videoWidth || 640;
+      const h = videoEl.videoHeight || 480;
+      captureCanvas.width = w;
+      captureCanvas.height = h;
+      const ctx = captureCanvas.getContext("2d");
+      ctx.drawImage(videoEl, 0, 0, w, h);
+      return captureCanvas.toDataURL("image/jpeg", 0.85);
+    }
+
+    function drawBoxes(results, imgW, imgH) {
+      const rect = videoAttend.getBoundingClientRect();
+      overlayAttend.width = rect.width;
+      overlayAttend.height = rect.height;
+      const ctx = overlayAttend.getContext("2d");
+      ctx.clearRect(0, 0, overlayAttend.width, overlayAttend.height);
+
+      const scaleX = overlayAttend.width / imgW;
+      const scaleY = overlayAttend.height / imgH;
+
+      for (const r of results) {
+        const [top, right, bottom, left] = r.box;
+        const x = left * scaleX;
+        const y = top * scaleY;
+        const w = (right - left) * scaleX;
+        const h = (bottom - top) * scaleY;
+
+        let color = "#ef4444"; // Đỏ: Unknown
+        let label = "Unknown";
+        if (r.code) {
+          if (r.marked) {
+            color = "#22c55e"; // Xanh lá: Đã điểm danh thành công
+            label = `${r.code} - ${r.name} | ĐÃ ĐIỂM DANH ✓`;
+          } else {
+            color = "#f59e0b"; // Cam: Nhận ra mặt, đang chờ chớp mắt
+            const earTxt = r.ear !== null && r.ear !== undefined ? ` EAR=${r.ear}` : "";
+            const livenessOn = document.getElementById("livenessToggle").checked;
+            label = livenessOn
+              ? `${r.code} - ${r.name} | Hãy CHỚP MẮT (${earTxt.trim()})`
+              : `${r.code} - ${r.name} | Đang xác nhận...`;
+          }
+        }
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x, y, w, h);
+
+        ctx.font = "bold 13px Segoe UI, sans-serif";
+        const tw = ctx.measureText(label).width + 12;
+        ctx.fillStyle = color;
+        ctx.fillRect(x, Math.max(0, y - 24), tw, 24);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(label, x + 6, Math.max(16, y - 7));
+      }
+    }
+
+    function toggleAttend() {
+      attending = !attending;
+      const btn = document.getElementById("btnToggleAttend");
+      if (attending) {
+        btn.textContent = "Dừng điểm danh";
+        btn.classList.add("btn-danger");
+        document.getElementById("attendStatus").textContent = "Đang quét khuôn mặt...";
+        recognizeLoop();
+      } else {
+        btn.textContent = "Bắt đầu điểm danh";
+        btn.classList.remove("btn-danger");
+        const ctx = overlayAttend.getContext("2d");
+        ctx.clearRect(0, 0, overlayAttend.width, overlayAttend.height);
+        document.getElementById("attendOvalRing").setAttribute("stroke", "rgba(255,255,255,0.5)");
+        document.getElementById("attendStatus").textContent = "Đã tạm dừng nhận dạng.";
+      }
+    }
+
+    async function recognizeLoop() {
+      if (!attending) return;
+      const session = document.getElementById("sessionInput").value.trim() || "Buổi 1";
+      const enhance = document.getElementById("claheToggle").checked;
+      const liveness = document.getElementById("livenessToggle").checked;
+      try {
+        const image = grabFrame(videoAttend);
+        const res = await fetch("/api/recognize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image, session, enhance, liveness })
+        });
+        const data = await res.json();
+        if (res.ok && attending) {
+          drawBoxes(data.results, data.w, data.h);
+          let newlyMarked = false;
+          for (const r of data.results) {
+            if (r.new) {
+              newlyMarked = true;
+              showToast(`Điểm danh thành công: ${r.code} - ${r.name}`);
+            }
+          }
+          if (newlyMarked) loadTodayLogs();
+          const ring = document.getElementById("attendOvalRing");
+          if (data.results.length === 0) {
+            ring.setAttribute("stroke", "rgba(255,255,255,0.5)");
+            document.getElementById("attendStatus").textContent = "Chưa phát hiện khuôn mặt nào.";
+          } else {
+            const r = data.results[0];
+            if (!r.code) {
+              ring.setAttribute("stroke", "#ef4444");
+              document.getElementById("attendStatus").textContent = "Khuôn mặt chưa đăng ký (Unknown).";
+            } else if (r.marked) {
+              ring.setAttribute("stroke", "#22c55e");
+              document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Đã điểm danh thành công.`;
+            } else {
+              ring.setAttribute("stroke", "#f59e0b");
+              document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Vui lòng chớp mắt để xác nhận người thật (EAR=${r.ear}).`;
+            }
+          }
+        }
+      } catch (e) {
+        document.getElementById("attendStatus").textContent = "Lỗi kết nối server: " + e.message;
+      }
+      if (attending) setTimeout(recognizeLoop, 100);
+    }
+
+    const POSES = [
+      { key: "straight", label: "1. Thẳng", icon: "🙂", hint: "Đưa mặt vào khung Oval & Nhìn THẲNG" },
+      { key: "left", label: "2. Trái", icon: "⬅️", hint: "Quay nhẹ mặt sang TRÁI" },
+      { key: "right", label: "3. Phải", icon: "➡️", hint: "Quay nhẹ mặt sang PHẢI" },
+      { key: "up", label: "4. Ngẩng", icon: "⬆️", hint: "Ngẩng nhẹ đầu LÊN trên" },
+      { key: "down", label: "5. Cúi", icon: "⬇️", hint: "Cúi nhẹ đầu XUỐNG dưới" }
+    ];
+    const OVAL_CIRC = 565;
+    let capturedPoses = [null, null, null, null, null];
+    let poseReports = [null, null, null, null, null];
+    let activePoseIdx = 0;
+    let ekycRunning = false;
+    let holdHits = 0;
+
+    function setOvalProgress(ratio) {
+      const el = document.getElementById("ovalProgress");
+      const clamped = Math.max(0, Math.min(1, ratio));
+      el.style.strokeDashoffset = String(OVAL_CIRC * (1 - clamped));
+    }
+
+    function renderPoseGrid() {
+      const grid = document.getElementById("poseGrid");
+      grid.innerHTML = POSES.map((p, idx) => {
+        const img = capturedPoses[idx];
+        const rep = poseReports[idx];
+        let border = idx === activePoseIdx ? "2px solid var(--primary)" : "1px solid var(--border)";
+        let infoHtml = `<div style="font-size:10px;color:var(--muted);">Chờ quét</div>`;
+        if (rep) {
+          if (rep.face_count === 0) {
+            infoHtml = `<div style="font-size:10px;color:#dc2626;font-weight:600;">❌ Thiếu mặt</div>`;
+          } else if (!rep.ok) {
+            infoHtml = `<div style="font-size:10px;color:#d97706;font-weight:600;">⚠️ ${rep.warnings[0]}</div>`;
+          } else {
+            infoHtml = `<div style="font-size:10px;color:#16a34a;font-weight:600;">✅ Đạt</div>`;
+          }
+        }
+        return `
+          <div style="border:${border};border-radius:8px;padding:5px;text-align:center;background:#f8fafc;">
+            <div style="font-size:11px;font-weight:600;margin-bottom:4px;">${p.icon} ${p.label}</div>
+            ${img
+              ? `<img src="${img}" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:6px;transform:scaleX(-1);" />`
+              : `<div style="width:100%;aspect-ratio:4/3;background:#e2e8f0;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:18px;">${p.icon}</div>`
+            }
+            <div style="margin:3px 0;min-height:16px;">${infoHtml}</div>
+            <button class="btn btn-outline" style="padding:2px 6px;font-size:10px;width:100%;" onclick="capturePoseAt(${idx})">${img ? "Chụp lại" : "Chụp tay"}</button>
+          </div>
+        `;
+      }).join("");
+
+      const validCount = poseReports.filter(r => r && r.face_count >= 1).length;
+      const saveBtn = document.getElementById("btnSaveStudent");
+      saveBtn.textContent = `Lưu SV (${validCount}/5)`;
+      saveBtn.disabled = validCount < 3;
+    }
+
+    function toggleEkyc() {
+      ekycRunning = !ekycRunning;
+      const btn = document.getElementById("btnEkyc");
+      if (ekycRunning) {
+        const nextEmpty = capturedPoses.findIndex(x => x === null);
+        activePoseIdx = nextEmpty !== -1 ? nextEmpty : 0;
+        holdHits = 0;
+        setOvalProgress(0);
+        btn.textContent = "Dừng quét eKYC";
+        btn.classList.add("btn-danger");
+        ekycLoop();
+      } else {
+        btn.textContent = "Bắt đầu quét eKYC";
+        btn.classList.remove("btn-danger");
+        setOvalProgress(0);
+        document.getElementById("poseGuide").textContent = "Đã tạm dừng quét eKYC.";
+      }
+    }
+
+    async function ekycLoop() {
+      if (!ekycRunning) return;
+      if (activePoseIdx >= POSES.length) {
+        ekycRunning = false;
+        document.getElementById("btnEkyc").textContent = "Bắt đầu quét eKYC";
+        document.getElementById("btnEkyc").classList.remove("btn-danger");
+        document.getElementById("poseGuide").textContent = "Hoàn tất 5 góc! Kiểm tra ảnh bên dưới và bấm Lưu SV.";
+        setOvalProgress(1);
+        return;
+      }
+
+      const pose = POSES[activePoseIdx];
+      document.getElementById("poseGuide").textContent = `Bước ${activePoseIdx + 1}/5: ${pose.hint}`;
+      const img = grabFrame(videoReg);
+
+      try {
+        const res = await fetch("/api/check-pose", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image: img, pose: pose.key })
+        });
+        const data = await res.json();
+        if (!ekycRunning) return;
+
+        if (data.matched) {
+          holdHits += 1;
+          setOvalProgress(holdHits / 2);
+          document.getElementById("regStatus").textContent = `${pose.label}: ${data.message} (${holdHits}/2)`;
+
+          if (holdHits >= 2) {
+            // Đủ 2 nhịp ổn định -> Chụp tự động và chuyển góc tiếp theo
+            capturedPoses[activePoseIdx] = img;
+            poseReports[activePoseIdx] = {
+              ok: true,
+              face_count: 1,
+              brightness: data.brightness,
+              sharpness: data.sharpness,
+              warnings: []
+            };
+            showToast(`Đã chụp xong ${pose.label}`);
+            holdHits = 0;
+            setOvalProgress(0);
+            const nextEmpty = capturedPoses.findIndex(x => x === null);
+            activePoseIdx = nextEmpty !== -1 ? nextEmpty : POSES.length;
+            renderPoseGrid();
+          }
+        } else {
+          holdHits = 0;
+          setOvalProgress(0);
+          document.getElementById("regStatus").textContent = `${pose.label}: ${data.message}`;
+        }
+      } catch (e) {
+        document.getElementById("regStatus").textContent = "Lỗi kiểm tra góc: " + e.message;
+      }
+
+      if (ekycRunning) setTimeout(ekycLoop, 180);
+    }
+
+    async function capturePoseAt(idx) {
+      const statusEl = document.getElementById("regStatus");
+      const img = grabFrame(videoReg);
+      capturedPoses[idx] = img;
+      statusEl.textContent = `Đang kiểm tra chất lượng ảnh (${POSES[idx].label})...`;
+
+      try {
+        const res = await fetch("/api/check-face", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image: img })
+        });
+        const rep = await res.json();
+        poseReports[idx] = rep;
+        statusEl.textContent = rep.warnings && rep.warnings.length > 0
+          ? `${POSES[idx].label}: ${rep.warnings.join(" | ")}`
+          : `${POSES[idx].label}: Ảnh đạt chuẩn (Sáng: ${rep.brightness}, Nét: ${rep.sharpness}).`;
+      } catch (e) {
+        statusEl.textContent = "Lỗi kiểm tra ảnh: " + e.message;
+      }
+      renderPoseGrid();
+    }
+
+    async function saveStudent() {
+      const code = document.getElementById("regCode").value.trim();
+      const name = document.getElementById("regName").value.trim();
+      const statusEl = document.getElementById("regStatus");
+      const saveBtn = document.getElementById("btnSaveStudent");
+
+      if (!code || !name) {
+        statusEl.textContent = "Vui lòng nhập đầy đủ Mã SV và Họ tên.";
+        return;
+      }
+      const images = capturedPoses.filter((im, i) => im && poseReports[i] && poseReports[i].face_count >= 1);
+      if (images.length < 3) {
+        statusEl.textContent = "Cần ít nhất 3 ảnh có khuôn mặt hợp lệ.";
+        return;
+      }
+
+      const overwrite = document.getElementById("regOverwrite").checked;
+      saveBtn.disabled = true;
+      statusEl.textContent = "Đang trích xuất vector khuôn mặt (128-d)...";
+      try {
+        const res = await fetch("/api/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, name, images, overwrite })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          statusEl.textContent = `Đăng ký thành công ${code} - ${name} (${data.saved} mẫu hợp lệ).`;
+          document.getElementById("regCode").value = "";
+          document.getElementById("regName").value = "";
+          capturedPoses = [null, null, null, null, null];
+          poseReports = [null, null, null, null, null];
+          activePoseIdx = 0;
+          setOvalProgress(0);
+          renderPoseGrid();
+          loadStudents();
+        } else {
+          statusEl.textContent = "Lỗi: " + data.error;
+          saveBtn.disabled = false;
+        }
+      } catch (err) {
+        statusEl.textContent = "Lỗi kết nối: " + err.message;
+        saveBtn.disabled = false;
+      }
+    }
+
+    async function loadStudents() {
+      const res = await fetch("/api/students");
+      const data = await res.json();
+      const tbody = document.getElementById("studentTable");
+      document.getElementById("studentCount").textContent = data.students.length;
+      tbody.innerHTML = data.students.map(s => `
+        <tr>
+          <td>${s.code}</td>
+          <td>${s.name}</td>
+          <td><span class="badge">${s.sample_count} ảnh</span></td>
+          <td><button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" onclick="removeStudent('${s.code}')">Xóa</button></td>
+        </tr>
+      `).join("");
+    }
+
+    async function removeStudent(code) {
+      if (!confirm(`Xóa sinh viên ${code}?`)) return;
+      await fetch(`/api/students/${encodeURIComponent(code)}`, { method: "DELETE" });
+      loadStudents();
+    }
+
+    async function loadTodayLogs() {
+      const session = document.getElementById("sessionInput").value.trim();
+      const url = `/api/log?day=${todayStr()}&session=${encodeURIComponent(session)}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      document.getElementById("todayCount").textContent = data.rows.length;
+      document.getElementById("todayTable").innerHTML = data.rows.map(r => `
+        <tr><td>${r.code}</td><td>${r.name}</td><td>${r.session}</td><td>${r.time}</td></tr>
+      `).join("");
+    }
+
+    async function loadLogs() {
+      const day = document.getElementById("logDay").value || todayStr();
+      const session = document.getElementById("logSession").value.trim();
+      const res = await fetch(`/api/log?day=${encodeURIComponent(day)}&session=${encodeURIComponent(session)}`);
+      const data = await res.json();
+      document.getElementById("logTable").innerHTML = data.rows.map((r, i) => `
+        <tr><td>${i + 1}</td><td>${r.code}</td><td>${r.name}</td><td>${r.session}</td><td>${r.day}</td><td>${r.time}</td></tr>
+      `).join("");
+    }
+
+    function downloadExcel() {
+      const day = document.getElementById("logDay").value || todayStr();
+      const session = document.getElementById("logSession").value.trim();
+      window.location.href = `/export?day=${encodeURIComponent(day)}&session=${encodeURIComponent(session)}`;
+    }
+
+    async function syncGoogleSheet() {
+      const spreadsheet_name = document.getElementById("sheetName").value.trim();
+      const day = document.getElementById("logDay").value || todayStr();
+      const session = document.getElementById("logSession").value.trim();
+      const res = await fetch("/api/sync-sheets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ spreadsheet_name, day, session })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        showToast(`Đã đồng bộ ${data.synced} dòng lên Google Sheets!`);
+      } else {
+        alert("Không thể đồng bộ: " + data.error);
+      }
+    }
+
+    async function inspectImage() {
+      const fileInput = document.getElementById("imgUpload");
+      if (!fileInput.files.length) {
+        alert("Vui lòng chọn một file ảnh.");
+        return;
+      }
+      const fd = new FormData();
+      fd.append("file", fileInput.files[0]);
+      fd.append("denoise", document.getElementById("pipeDenoise").checked);
+      fd.append("enhance", document.getElementById("pipeClahe").checked);
+
+      document.getElementById("pipeStatus").textContent = "Đang xử lý pipeline ảnh...";
+      const res = await fetch("/api/inspect-image", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("pipeStatus").textContent = "Lỗi: " + data.error;
+        return;
+      }
+      document.getElementById("stepOrig").src = data.steps.original;
+      document.getElementById("stepPrep").src = data.steps.preprocessed;
+      document.getElementById("stepDetect").src = data.steps.detection_landmarks;
+      document.getElementById("stepRecog").src = data.steps.recognition;
+
+      const summary = data.faces.length
+        ? data.faces.map(f => f.code ? `${f.code} - ${f.name} (d=${f.distance})` : `Unknown (d=${f.distance})`).join("; ")
+        : "Không phát hiện khuôn mặt nào";
+      document.getElementById("pipeStatus").textContent =
+        `Kết quả: ${summary} | Thời gian: ${data.elapsed_ms} ms (~${data.fps} FPS)`;
+    }
+
+    async function inspectVideo() {
+      const fileInput = document.getElementById("vidUpload");
+      if (!fileInput.files.length) {
+        alert("Vui lòng chọn một file video.");
+        return;
+      }
+      const fd = new FormData();
+      fd.append("file", fileInput.files[0]);
+      fd.append("session", document.getElementById("vidSession").value.trim() || "Buổi 1");
+      fd.append("auto_mark", document.getElementById("vidAutoMark").checked);
+
+      document.getElementById("vidStatus").textContent = "Đang trích xuất & nhận dạng các khung hình từ video...";
+      const res = await fetch("/api/inspect-video", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("vidStatus").textContent = "Lỗi: " + data.error;
+        return;
+      }
+      const names = data.recognized.length
+        ? data.recognized.map(r => `${r.code} - ${r.name} (${r.hits} lần)`).join(", ")
+        : "Không nhận dạng được sinh viên nào đã đăng ký";
+      document.getElementById("vidStatus").textContent =
+        `Đã xử lý ${data.sampled_frames} frame mẫu (${data.avg_ms} ms/frame ~ ${data.avg_fps} FPS). Nhận dạng: ${names}`;
+      document.getElementById("vidPreviews").innerHTML = data.previews
+        .map(src => `<img src="${src}" style="width:100%;border-radius:8px;border:1px solid var(--border);" />`)
+        .join("");
+      loadTodayLogs();
+    }
+
+    document.getElementById("logDay").value = todayStr();
+    renderPoseGrid();
+    initCamera();
+    loadTodayLogs();
+    loadStudents();
+  </script>
+</body>
+</html>
