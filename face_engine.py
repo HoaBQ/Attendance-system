@@ -284,13 +284,36 @@ class FaceEngine:
         return float((v1 + v2) / (2.0 * h)) if h > 1e-6 else 0.3
 
     @classmethod
-    def _compute_avg_ear(cls, landmarks: dict) -> Optional[float]:
-        """Tính trung bình EAR của hai mắt."""
+    def _compute_eye_ears(
+        cls, landmarks: dict
+    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Tính EAR riêng từng mắt (trái, phải) và trung bình hai mắt."""
         left = landmarks.get("left_eye")
         right = landmarks.get("right_eye")
         if not left or not right:
-            return None
-        return round((cls._eye_aspect_ratio(left) + cls._eye_aspect_ratio(right)) / 2.0, 3)
+            return None, None, None
+        l_ear = round(cls._eye_aspect_ratio(left), 3)
+        r_ear = round(cls._eye_aspect_ratio(right), 3)
+        return l_ear, r_ear, round((l_ear + r_ear) / 2.0, 3)
+
+    @staticmethod
+    def _compute_head_pose(landmarks: dict) -> Tuple[Optional[float], Optional[float]]:
+        """Tính tỷ lệ yaw và pitch của đầu để kiểm tra độ ổn định (chống lắc ảnh tĩnh)."""
+        chin = landmarks.get("chin")
+        nose_tip = landmarks.get("nose_tip")
+        left_eye = landmarks.get("left_eye")
+        right_eye = landmarks.get("right_eye")
+        if not (chin and len(chin) >= 17 and nose_tip and left_eye and right_eye):
+            return None, None
+        nose_x = float(np.mean([p[0] for p in nose_tip]))
+        nose_y = float(np.mean([p[1] for p in nose_tip]))
+        d_left = max(1.0, nose_x - chin[0][0])
+        d_right = max(1.0, chin[16][0] - nose_x)
+        yaw_ratio = d_left / d_right
+        eye_y = float(np.mean([p[1] for p in (left_eye + right_eye)]))
+        chin_y = float(chin[8][1])
+        pitch_ratio = (nose_y - eye_y) / max(1.0, chin_y - eye_y)
+        return yaw_ratio, pitch_ratio
 
     def recognize_frame(
         self,
@@ -330,7 +353,15 @@ class FaceEngine:
             enc = encs[0]
             top, right, bottom, left = best_box
             code, name, student_class, distance = self._match_encoding(enc)
-            ear = self._compute_avg_ear(landmarks_list[0]) if landmarks_list else None
+            lm0 = landmarks_list[0] if landmarks_list else None
+            left_ear, right_ear, ear = (
+                self._compute_eye_ears(lm0) if lm0 else (None, None, None)
+            )
+            yaw, pitch = self._compute_head_pose(lm0) if lm0 else (None, None)
+            cx = (left + right) / 2.0
+            cy = (top + bottom) / 2.0
+            fw = max(1.0, float(right - left))
+
             confirmed = False
             blinked = False
             streak = 0
@@ -353,35 +384,109 @@ class FaceEngine:
                     streak = self._streaks.get(key, 0) + 1
                     self._streaks[key] = streak
 
-                    if require_liveness and ear is not None:
+                    if (
+                        require_liveness
+                        and ear is not None
+                        and left_ear is not None
+                        and right_ear is not None
+                    ):
                         st = self._liveness_state.setdefault(
-                            key, {"phase": "WAIT_OPEN", "open_ear": ear, "min_ear": ear}
+                            key,
+                            {
+                                "phase": "WAIT_OPEN",
+                                "stable_frames": 0,
+                                "open_ear": ear,
+                                "open_left": left_ear,
+                                "open_right": right_ear,
+                                "min_ear": ear,
+                                "min_left": left_ear,
+                                "min_right": right_ear,
+                                "prev_geom": (cx, cy, fw, yaw, pitch),
+                            },
                         )
-                        phase = st["phase"]
-                        if phase == "WAIT_OPEN":
-                            # Pha 1: Hạ ngưỡng mở mắt xuống 0.14 để người cận lâu năm / mắt nhỏ luôn vào được pha đo
-                            if ear >= 0.14:
-                                st["open_ear"] = ear
-                                st["min_ear"] = ear
-                                st["phase"] = "WAIT_CLOSE"
-                        elif phase == "WAIT_CLOSE":
-                            # Cập nhật nền open_ear bằng trung bình trượt (tránh 1 frame nhiễu làm kẹt ngưỡng quá cao)
-                            close_ratio = ear <= st["open_ear"] * 0.84
-                            close_drop = (st["open_ear"] - ear) >= 0.028
-                            if close_ratio or close_drop:
-                                st["min_ear"] = ear
-                                st["phase"] = "WAIT_REOPEN"
-                            elif ear >= 0.14:
-                                st["open_ear"] = 0.75 * st["open_ear"] + 0.25 * ear
-                        elif phase == "WAIT_REOPEN":
-                            st["min_ear"] = min(st["min_ear"], ear)
-                            # Pha 3: Mắt mở lại so với đáy nhắm mắt -> hoàn tất chu trình Mở -> Nhắm -> Mở
-                            if ear >= st["min_ear"] + 0.020 or ear >= st["open_ear"] * 0.90:
-                                st["phase"] = "DONE"
 
-                        liveness_phase = st["phase"]
-                        blinked = liveness_phase == "DONE"
-                        confirmed = blinked
+                        # Chống lắc ảnh tĩnh: nếu khung mặt dịch chuyển hoặc nghiêng/xoay mạnh -> reset trạng thái chớp mắt
+                        prev_cx, prev_cy, prev_fw, prev_yaw, prev_pitch = st["prev_geom"]
+                        moved = (
+                            abs(cx - prev_cx) / fw > 0.06
+                            or abs(cy - prev_cy) / fw > 0.06
+                            or abs(fw - prev_fw) / fw > 0.06
+                        )
+                        tilted = (
+                            yaw is not None
+                            and prev_yaw is not None
+                            and (
+                                abs(yaw - prev_yaw) > 0.12
+                                or abs(pitch - prev_pitch) > 0.07
+                            )
+                        )
+                        st["prev_geom"] = (cx, cy, fw, yaw, pitch)
+
+                        if st["phase"] != "DONE" and (moved or tilted):
+                            st["phase"] = "WAIT_OPEN"
+                            st["stable_frames"] = 0
+                            st["open_ear"] = ear
+                            st["open_left"] = left_ear
+                            st["open_right"] = right_ear
+                            liveness_phase = "HOLD_STILL"
+                            blinked = False
+                            confirmed = False
+                        else:
+                            phase = st["phase"]
+                            if phase == "WAIT_OPEN":
+                                # Pha 1: Cần 2 frame đầu đứng yên & mắt mở (>= 0.14) để lấy nền ổn định
+                                if ear >= 0.14:
+                                    st["stable_frames"] += 1
+                                    if st["stable_frames"] == 1:
+                                        st["open_ear"] = ear
+                                        st["open_left"] = left_ear
+                                        st["open_right"] = right_ear
+                                    else:
+                                        st["open_ear"] = 0.5 * st["open_ear"] + 0.5 * ear
+                                        st["open_left"] = 0.5 * st["open_left"] + 0.5 * left_ear
+                                        st["open_right"] = 0.5 * st["open_right"] + 0.5 * right_ear
+                                        st["min_ear"] = st["open_ear"]
+                                        st["min_left"] = st["open_left"]
+                                        st["min_right"] = st["open_right"]
+                                        st["phase"] = "WAIT_CLOSE"
+                                else:
+                                    st["stable_frames"] = 0
+                            elif phase == "WAIT_CLOSE":
+                                # Pha 2: Cả HAI mắt phải cùng khép đồng bộ khi đầu giữ yên
+                                both_ratio = (
+                                    left_ear <= st["open_left"] * 0.85
+                                    and right_ear <= st["open_right"] * 0.85
+                                    and ear <= st["open_ear"] * 0.84
+                                )
+                                both_drop = (
+                                    (st["open_left"] - left_ear) >= 0.025
+                                    and (st["open_right"] - right_ear) >= 0.025
+                                )
+                                if both_ratio or both_drop:
+                                    st["min_ear"] = ear
+                                    st["min_left"] = left_ear
+                                    st["min_right"] = right_ear
+                                    st["phase"] = "WAIT_REOPEN"
+                                elif ear >= 0.14:
+                                    st["open_ear"] = 0.75 * st["open_ear"] + 0.25 * ear
+                                    st["open_left"] = 0.75 * st["open_left"] + 0.25 * left_ear
+                                    st["open_right"] = 0.75 * st["open_right"] + 0.25 * right_ear
+                            elif phase == "WAIT_REOPEN":
+                                st["min_ear"] = min(st["min_ear"], ear)
+                                st["min_left"] = min(st["min_left"], left_ear)
+                                st["min_right"] = min(st["min_right"], right_ear)
+                                # Pha 3: Cả hai mắt cùng mở lại gần mức nền ban đầu -> xác nhận người thật
+                                both_reopened = (
+                                    left_ear >= st["min_left"] + 0.018
+                                    and right_ear >= st["min_right"] + 0.018
+                                    and ear >= st["open_ear"] * 0.88
+                                )
+                                if both_reopened:
+                                    st["phase"] = "DONE"
+
+                            liveness_phase = st["phase"]
+                            blinked = liveness_phase == "DONE"
+                            confirmed = blinked
                     else:
                         confirmed = streak >= self.confirm_frames
 

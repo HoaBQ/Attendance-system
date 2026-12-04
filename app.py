@@ -13,12 +13,16 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from database import (
+    add_class,
+    class_exists,
     clear_attendance_logs,
+    delete_class,
     delete_student,
     get_attendance_logs,
     get_student,
     init_db,
     is_attendance_marked,
+    list_class_details,
     list_classes,
     list_sessions,
     list_students,
@@ -79,7 +83,14 @@ def api_register():
     overwrite = bool(data.get("overwrite", False))
 
     if not code or not name or not class_name:
-        return jsonify(error="Vui lòng nhập đầy đủ Mã sinh viên, Họ tên và Lớp học."), 400
+        return jsonify(error="Vui lòng nhập đầy đủ Mã sinh viên, Họ tên và chọn Lớp học."), 400
+    if not class_exists(class_name):
+        return (
+            jsonify(
+                error=f"Lớp '{class_name}' chưa được tạo. Hãy thêm lớp ở mục Quản lý lớp học trước."
+            ),
+            400,
+        )
     existing = get_student(code)
     if existing and not overwrite:
         return (
@@ -129,7 +140,28 @@ def api_register():
 
 @app.get("/api/classes")
 def api_classes():
-    return jsonify(classes=list_classes())
+    return jsonify(classes=list_classes(), details=list_class_details())
+
+
+@app.post("/api/classes")
+def api_add_class():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip()
+    if not name:
+        return jsonify(error="Vui lòng nhập tên lớp học."), 400
+    created = add_class(name)
+    if not created:
+        return jsonify(error=f"Lớp '{name}' đã tồn tại."), 409
+    return jsonify(ok=True, name=name), 201
+
+
+@app.delete("/api/classes/<path:name>")
+def api_delete_class(name: str):
+    ok, err = delete_class(name.strip())
+    if not ok:
+        status = 404 if "Không tìm thấy" in err else 409
+        return jsonify(error=err), status
+    return jsonify(ok=True)
 
 
 @app.get("/api/students")

@@ -26,6 +26,11 @@ def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS classes (
+                name TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS students (
                 code TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -79,6 +84,68 @@ def init_db() -> None:
                 """
             )
 
+        # Đồng bộ các lớp cũ đã có trong students/attendance vào bảng classes
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO classes (name, created_at)
+            SELECT DISTINCT class_name, ? FROM students WHERE TRIM(class_name) != ''
+            UNION
+            SELECT DISTINCT class_name, ? FROM attendance WHERE TRIM(class_name) != ''
+            """,
+            (now_str, now_str),
+        )
+
+
+def add_class(name: str) -> bool:
+    """Thêm lớp học mới. Trả về True nếu tạo mới, False nếu đã tồn tại."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO classes (name, created_at) VALUES (?, ?)",
+            (name, now_str),
+        )
+        return cur.rowcount == 1
+
+
+def class_exists(name: str) -> bool:
+    """Kiểm tra lớp học đã được tạo chưa."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM classes WHERE name = ?", (name,)
+        ).fetchone()
+    return row is not None
+
+
+def delete_class(name: str) -> Tuple[bool, str]:
+    """Xóa lớp học nếu chưa có sinh viên nào thuộc lớp đó."""
+    with get_conn() as conn:
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM students WHERE class_name = ?", (name,)
+        ).fetchone()
+        cnt = int(cnt_row["cnt"]) if cnt_row else 0
+        if cnt > 0:
+            return False, f"Lớp '{name}' đang có {cnt} sinh viên, hãy xóa sinh viên trước."
+        cur = conn.execute("DELETE FROM classes WHERE name = ?", (name,))
+        if cur.rowcount == 0:
+            return False, "Không tìm thấy lớp học."
+        return True, ""
+
+
+def list_class_details() -> List[dict]:
+    """Lấy danh sách lớp học kèm số sinh viên đã đăng ký."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.name, c.created_at, COUNT(s.code) AS student_count
+            FROM classes c
+            LEFT JOIN students s ON s.class_name = c.name
+            GROUP BY c.name, c.created_at
+            ORDER BY c.name ASC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
 
 def upsert_student(
     code: str, name: str, class_name: str, encodings: List[List[float]]
@@ -87,6 +154,11 @@ def upsert_student(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     payload = json.dumps(encodings)
     with get_conn() as conn:
+        if class_name:
+            conn.execute(
+                "INSERT OR IGNORE INTO classes (name, created_at) VALUES (?, ?)",
+                (class_name, now_str),
+            )
         conn.execute(
             """
             INSERT INTO students (code, name, class_name, encodings, created_at)
@@ -148,10 +220,12 @@ def list_students(class_name: str = "") -> List[dict]:
 
 
 def list_classes() -> List[str]:
-    """Lấy danh sách các lớp học hiện có từ bảng sinh viên và lịch sử điểm danh."""
+    """Lấy danh sách các lớp học hiện có."""
     with get_conn() as conn:
         rows = conn.execute(
             """
+            SELECT name AS class_name FROM classes WHERE TRIM(name) != ''
+            UNION
             SELECT DISTINCT class_name FROM students WHERE TRIM(class_name) != ''
             UNION
             SELECT DISTINCT class_name FROM attendance WHERE TRIM(class_name) != ''

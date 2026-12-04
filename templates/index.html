@@ -273,7 +273,9 @@
           <div class="controls">
             <input id="regCode" type="text" placeholder="Mã SV (vd: SV001)" style="width:120px;" />
             <input id="regName" type="text" placeholder="Họ và tên" style="flex:1;min-width:130px;" />
-            <input id="regClass" type="text" list="classListOptions" placeholder="Lớp học (vd: 24110CLST1)" style="width:155px;" />
+            <select id="regClass" style="min-width:165px;">
+              <option value="">-- Chọn lớp học --</option>
+            </select>
             <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
               <input id="regOverwrite" type="checkbox" /> Ghi đè nếu trùng MSSV
             </label>
@@ -287,20 +289,31 @@
           <div id="regStatus" class="status-box">Hệ thống tự động kiểm tra góc mặt, độ sáng, độ nét và load vòng xanh để chụp 4 góc.</div>
         </div>
 
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-            <h2 style="margin:0;">Danh sách sinh viên (<span id="studentCount">0</span>)</h2>
-            <select id="studentClassFilter" onchange="loadStudents()" style="padding:6px 10px;font-size:13px;">
-              <option value="">-- Tất cả các lớp --</option>
-            </select>
+        <div style="display:flex;flex-direction:column;gap:16px;">
+          <div class="card">
+            <h2>Quản lý lớp học (<span id="classCount">0</span>)</h2>
+            <div class="controls" style="margin-top:0;">
+              <input id="newClassName" type="text" placeholder="Nhập tên lớp mới (vd: Xử lý ảnh số chiều T3)" style="flex:1;min-width:180px;" onkeydown="if(event.key==='Enter') createClass()" />
+              <button class="btn" onclick="createClass()">+ Thêm lớp</button>
+            </div>
+            <div id="classChipList" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;"></div>
           </div>
-          <div style="max-height: 420px; overflow: auto;">
-            <table>
-              <thead>
-                <tr><th>Mã SV</th><th>Họ tên</th><th>Lớp</th><th>Số mẫu</th><th>Thao tác</th></tr>
-              </thead>
-              <tbody id="studentTable"></tbody>
-            </table>
+
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+              <h2 style="margin:0;">Danh sách sinh viên (<span id="studentCount">0</span>)</h2>
+              <select id="studentClassFilter" onchange="loadStudents()" style="padding:6px 10px;font-size:13px;">
+                <option value="">-- Tất cả các lớp --</option>
+              </select>
+            </div>
+            <div style="max-height: 360px; overflow: auto;">
+              <table>
+                <thead>
+                  <tr><th>Mã SV</th><th>Họ tên</th><th>Lớp</th><th>Số mẫu</th><th>Thao tác</th></tr>
+                </thead>
+                <tbody id="studentTable"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>
@@ -392,7 +405,6 @@
     </section>
   </div>
 
-  <datalist id="classListOptions"></datalist>
   <div id="toast" class="toast"></div>
 
   <script>
@@ -443,9 +455,15 @@
       const res = await fetch("/api/classes");
       const data = await res.json();
       const classes = data.classes || [];
+      const details = data.details || [];
 
-      const datalist = document.getElementById("classListOptions");
-      datalist.innerHTML = classes.map(c => `<option value="${escHtml(c)}"></option>`).join("");
+      const regSel = document.getElementById("regClass");
+      const prevReg = regSel.value;
+      regSel.innerHTML = '<option value="">-- Chọn lớp học --</option>' +
+        classes.map(c => `<option value="${escHtml(c)}">${escHtml(c)}</option>`).join("");
+      if (classes.includes(prevReg)) {
+        regSel.value = prevReg;
+      }
 
       const selectIds = ["attendClass", "studentClassFilter", "logClass", "vidClass"];
       for (const id of selectIds) {
@@ -456,6 +474,56 @@
         if (classes.includes(prev)) {
           sel.value = prev;
         }
+      }
+
+      document.getElementById("classCount").textContent = details.length;
+      const chipWrap = document.getElementById("classChipList");
+      if (details.length === 0) {
+        chipWrap.innerHTML = '<span style="font-size:12px;color:var(--muted);">Chưa có lớp nào. Hãy thêm lớp ở trên trước khi đăng ký sinh viên.</span>';
+      } else {
+        chipWrap.innerHTML = details.map(item => `
+          <span style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:#eff6ff;border:1px solid #bfdbfe;font-size:12px;color:#1e3a8a;">
+            <span>${escHtml(item.name)} (${item.student_count} SV)</span>
+            ${item.student_count === 0
+              ? `<button type="button" data-name="${escHtml(item.name)}" onclick="removeClass(this.dataset.name)" title="Xóa lớp" style="border:none;background:none;color:#dc2626;cursor:pointer;font-weight:700;padding:0 2px;">×</button>`
+              : ""}
+          </span>
+        `).join("");
+      }
+    }
+
+    async function createClass() {
+      const input = document.getElementById("newClassName");
+      const name = input.value.trim();
+      if (!name) {
+        showToast("Vui lòng nhập tên lớp học.");
+        return;
+      }
+      const res = await fetch("/api/classes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        input.value = "";
+        await loadClasses();
+        document.getElementById("regClass").value = name;
+        showToast(`Đã thêm lớp "${name}"!`);
+      } else {
+        alert(data.error || "Không thể thêm lớp.");
+      }
+    }
+
+    async function removeClass(name) {
+      if (!confirm(`Xóa lớp học "${name}"?`)) return;
+      const res = await fetch(`/api/classes/${encodeURIComponent(name)}`, { method: "DELETE" });
+      const data = await res.json();
+      if (res.ok) {
+        await loadClasses();
+        showToast(`Đã xóa lớp "${name}".`);
+      } else {
+        alert(data.error || "Không thể xóa lớp.");
       }
     }
 
@@ -551,10 +619,12 @@
             const livenessOn = document.getElementById("livenessToggle").checked;
             if (!livenessOn) {
               label = `${r.code} - ${r.name} | Đang xác nhận...`;
+            } else if (r.liveness_phase === "HOLD_STILL") {
+              label = `${r.code} - ${r.name} | Giữ yên đầu khi chớp mắt`;
             } else if (r.liveness_phase === "WAIT_REOPEN") {
               label = `${r.code} - ${r.name} | Mở mắt lại! (${earTxt.trim()})`;
             } else {
-              label = `${r.code} - ${r.name} | Nhắm mắt ~0.3s rồi mở (${earTxt.trim()})`;
+              label = `${r.code} - ${r.name} | Giữ yên & chớp 2 mắt (${earTxt.trim()})`;
             }
           }
         }
@@ -632,10 +702,16 @@
               document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Đã điểm danh thành công.`;
             } else {
               ring.setAttribute("stroke", "#f59e0b");
-              document.getElementById("attendStatus").textContent =
-                r.liveness_phase === "WAIT_REOPEN"
-                  ? `${r.code} - ${r.name}: Đã nhận nhắm mắt, hãy mở mắt ra để hoàn tất (EAR=${r.ear}).`
-                  : `${r.code} - ${r.name}: Hãy nhắm mắt nhẹ ~0.3 giây rồi mở ra (EAR=${r.ear}).`;
+              if (r.liveness_phase === "HOLD_STILL") {
+                document.getElementById("attendStatus").textContent =
+                  `${r.code} - ${r.name}: Phát hiện rung/lắc — vui lòng giữ yên đầu rồi mới chớp mắt.`;
+              } else if (r.liveness_phase === "WAIT_REOPEN") {
+                document.getElementById("attendStatus").textContent =
+                  `${r.code} - ${r.name}: Đã nhận nhắm mắt, giữ yên đầu và mở mắt ra (EAR=${r.ear}).`;
+              } else {
+                document.getElementById("attendStatus").textContent =
+                  `${r.code} - ${r.name}: Giữ yên đầu và chớp cả 2 mắt ~0.3 giây (EAR=${r.ear}).`;
+              }
             }
           }
         }
