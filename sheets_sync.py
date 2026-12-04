@@ -44,12 +44,13 @@ def sync_logs_to_google_sheet(
         ws = sheet.add_worksheet(title=worksheet_title, rows=500, cols=6)
 
     ws.clear()
-    rows = [["Mã SV", "Họ tên", "Buổi học", "Ngày", "Giờ điểm danh"]]
+    rows = [["Mã SV", "Họ tên", "Lớp học", "Buổi học", "Ngày", "Giờ điểm danh"]]
     for item in logs:
         rows.append(
             [
                 item["code"],
                 item["name"],
+                item.get("class_name", ""),
                 item["session"],
                 item["day"],
                 item["time"],

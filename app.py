@@ -2,6 +2,7 @@
 
 import io
 import os
+import re
 import tempfile
 from datetime import datetime
 
@@ -18,6 +19,7 @@ from database import (
     get_student,
     init_db,
     is_attendance_marked,
+    list_classes,
     list_sessions,
     list_students,
     mark_attendance,
@@ -41,10 +43,13 @@ def api_check_pose():
     data = request.get_json(silent=True) or {}
     image_data = data.get("image")
     target_pose = str(data.get("pose", "straight")).strip()
+    mirrored = bool(data.get("mirrored", True))
     if not image_data:
         return jsonify(error="Thiếu dữ liệu ảnh."), 400
     try:
-        report = engine.check_ekyc_pose(image_data, target_pose=target_pose)
+        report = engine.check_ekyc_pose(
+            image_data, target_pose=target_pose, mirrored=mirrored
+        )
         return jsonify(report)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
@@ -69,16 +74,17 @@ def api_register():
     data = request.get_json(silent=True) or {}
     code = str(data.get("code", "")).strip()
     name = str(data.get("name", "")).strip()
+    class_name = str(data.get("class_name", "")).strip()
     images = data.get("images", [])
     overwrite = bool(data.get("overwrite", False))
 
-    if not code or not name:
-        return jsonify(error="Vui lòng nhập đầy đủ Mã sinh viên và Họ tên."), 400
+    if not code or not name or not class_name:
+        return jsonify(error="Vui lòng nhập đầy đủ Mã sinh viên, Họ tên và Lớp học."), 400
     existing = get_student(code)
     if existing and not overwrite:
         return (
             jsonify(
-                error=f"MSSV {code} đã tồn tại ({existing['name']}). Hãy tick 'Ghi đè nếu MSSV đã tồn tại' nếu muốn cập nhật."
+                error=f"MSSV {code} đã tồn tại ({existing['name']} - {existing['class_name'] or 'Chưa phân lớp'}). Hãy tick 'Ghi đè nếu trùng MSSV' nếu muốn cập nhật."
             ),
             409,
         )
@@ -103,14 +109,20 @@ def api_register():
             400,
         )
 
-    upsert_student(code, name, encodings)
+    upsert_student(code, name, class_name, encodings)
     total_vectors = engine.reload()
     return jsonify(ok=True, saved=len(encodings), total_vectors=total_vectors)
 
 
+@app.get("/api/classes")
+def api_classes():
+    return jsonify(classes=list_classes())
+
+
 @app.get("/api/students")
 def api_students():
-    return jsonify(students=list_students())
+    class_name = request.args.get("class_name", "").strip()
+    return jsonify(students=list_students(class_name=class_name))
 
 
 @app.delete("/api/students/<code>")
@@ -126,6 +138,7 @@ def api_delete_student(code: str):
 def api_recognize():
     data = request.get_json(silent=True) or {}
     image_data = data.get("image")
+    class_name = str(data.get("class_name", "")).strip()
     session = str(data.get("session", "Buổi 1")).strip() or "Buổi 1"
     enhance = bool(data.get("enhance", True))
     liveness = bool(data.get("liveness", True))
@@ -139,16 +152,19 @@ def api_recognize():
         return jsonify(error=str(exc)), 400
 
     results, width, height = engine.recognize_frame(
-        rgb, session=session, require_liveness=liveness
+        rgb, session=session, class_name=class_name, require_liveness=liveness
     )
     for item in results:
         item["new"] = False
         item["marked"] = False
-        if item["code"] is not None:
-            if is_attendance_marked(item["code"], session):
+        if item["code"] is not None and not item["wrong_class"]:
+            target_class = class_name or item["class_name"]
+            if is_attendance_marked(item["code"], session, class_name=target_class):
                 item["marked"] = True
             elif item["confirmed"]:
-                item["new"] = mark_attendance(item["code"], item["name"], session)
+                item["new"] = mark_attendance(
+                    item["code"], item["name"], target_class, session
+                )
                 item["marked"] = True
 
     return jsonify(
@@ -186,6 +202,7 @@ def api_inspect_video():
     if not file:
         return jsonify(error="Vui lòng chọn file video."), 400
 
+    class_name = request.form.get("class_name", "").strip()
     session = request.form.get("session", "Buổi 1").strip() or "Buổi 1"
     auto_mark = request.form.get("auto_mark", "true").lower() == "true"
 
@@ -204,7 +221,16 @@ def api_inspect_video():
 
     if auto_mark:
         for person in summary["recognized"]:
-            person["newly_marked"] = mark_attendance(person["code"], person["name"], session)
+            student_class = person.get("class_name", "")
+            if class_name and student_class != class_name:
+                person["wrong_class"] = True
+                person["newly_marked"] = False
+                continue
+            person["wrong_class"] = False
+            target_class = class_name or student_class
+            person["newly_marked"] = mark_attendance(
+                person["code"], person["name"], target_class, session
+            )
 
     return jsonify(summary)
 
@@ -212,51 +238,137 @@ def api_inspect_video():
 @app.get("/api/log")
 def api_log():
     day = request.args.get("day", datetime.now().strftime("%Y-%m-%d")).strip()
+    class_name = request.args.get("class_name", "").strip()
     session = request.args.get("session", "").strip()
-    rows = get_attendance_logs(day=day, session=session)
+    rows = get_attendance_logs(day=day, session=session, class_name=class_name)
     return jsonify(rows=rows)
 
 
 @app.get("/api/sessions")
 def api_sessions():
     day = request.args.get("day", "").strip()
-    return jsonify(sessions=list_sessions(day=day))
+    class_name = request.args.get("class_name", "").strip()
+    return jsonify(sessions=list_sessions(day=day, class_name=class_name))
 
 
 @app.delete("/api/log")
 def api_clear_logs():
-    deleted = clear_attendance_logs()
+    class_name = request.args.get("class_name", "").strip()
+    deleted = clear_attendance_logs(class_name=class_name)
     with engine._lock:
         engine._liveness_state.clear()
         engine._streaks.clear()
     return jsonify(ok=True, deleted=deleted)
 
 
+def _safe_filename_part(value: str) -> str:
+    """Loại bỏ ký tự không hợp lệ cho tên file trên Windows/macOS/Linux."""
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", value.strip())
+    return cleaned.strip("_")
+
+
+def _safe_sheet_title(value: str) -> str:
+    """Chuẩn hóa tên worksheet Excel (tối đa 31 ký tự, bỏ ký tự cấm)."""
+    cleaned = re.sub(r'[\[\]:*?/\\]+', "_", value.strip())
+    return (cleaned or "DiemDanh")[:31]
+
+
 @app.get("/export")
 def export_excel():
     day = request.args.get("day", datetime.now().strftime("%Y-%m-%d")).strip()
+    class_name = request.args.get("class_name", "").strip()
     session = request.args.get("session", "").strip()
-    rows = get_attendance_logs(day=day, session=session)
+    rows = get_attendance_logs(day=day, session=session, class_name=class_name)
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "DiemDanh"
+    ws.title = _safe_sheet_title(f"DiemDanh_{class_name}" if class_name else "DiemDanh")
 
-    headers = ["STT", "Mã SV", "Họ tên", "Buổi học", "Ngày", "Giờ điểm danh"]
+    headers = [
+        "STT",
+        "Mã SV",
+        "Họ tên",
+        "Lớp học",
+        "Buổi học",
+        "Ngày",
+        "Giờ điểm danh",
+        "Trạng thái",
+    ]
     ws.append(headers)
 
     header_fill = PatternFill(start_color="1E40AF", end_color="1E40AF", fill_type="solid")
     header_font = Font(bold=True, color="FFFFFF")
+    absent_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    absent_font = Font(color="991B1B")
+    summary_font = Font(bold=True)
+
     for col_idx in range(1, len(headers) + 1):
         cell = ws.cell(row=1, column=col_idx)
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center")
 
-    for idx, r in enumerate(rows, start=1):
-        ws.append([idx, r["code"], r["name"], r["session"], r["day"], r["time"]])
+    row_idx = 0
+    for r in rows:
+        row_idx += 1
+        ws.append(
+            [
+                row_idx,
+                r["code"],
+                r["name"],
+                r["class_name"] or "-",
+                r["session"],
+                r["day"],
+                r["time"],
+                "Có mặt",
+            ]
+        )
 
-    col_widths = [6, 15, 28, 18, 14, 16]
+    # Khi xuất theo 1 lớp học cụ thể, bổ sung danh sách sinh viên vắng của lớp đó và dòng tổng kết
+    if class_name:
+        attended_codes = {r["code"] for r in rows}
+        class_students = list_students(class_name=class_name)
+        absent_students = [s for s in class_students if s["code"] not in attended_codes]
+        for s in absent_students:
+            row_idx += 1
+            ws.append(
+                [
+                    row_idx,
+                    s["code"],
+                    s["name"],
+                    s["class_name"],
+                    session or "-",
+                    day,
+                    "",
+                    "Vắng",
+                ]
+            )
+            excel_row = ws.max_row
+            for col_idx in range(1, len(headers) + 1):
+                c = ws.cell(row=excel_row, column=col_idx)
+                c.fill = absent_fill
+                c.font = absent_font
+
+        present_count = len(attended_codes)
+        total_count = len(class_students)
+        absent_count = len(absent_students)
+        ws.append([])
+        ws.append(
+            [
+                "",
+                "Tổng kết",
+                f"Lớp: {class_name}",
+                f"Sĩ số: {total_count}",
+                f"Có mặt: {present_count}",
+                f"Vắng: {absent_count}",
+                "",
+                "",
+            ]
+        )
+        for col_idx in range(1, len(headers) + 1):
+            ws.cell(row=ws.max_row, column=col_idx).font = summary_font
+
+    col_widths = [6, 15, 28, 16, 18, 14, 16, 14]
     for idx, width in enumerate(col_widths, start=1):
         col_letter = ws.cell(row=1, column=idx).column_letter
         ws.column_dimensions[col_letter].width = width
@@ -265,8 +377,13 @@ def export_excel():
     wb.save(buf)
     buf.seek(0)
 
-    suffix = f"_{session}" if session else ""
-    filename = f"diemdanh_{day}{suffix}.xlsx".replace(" ", "_")
+    parts = ["diemdanh"]
+    if class_name:
+        parts.append(_safe_filename_part(class_name))
+    parts.append(_safe_filename_part(day))
+    if session:
+        parts.append(_safe_filename_part(session))
+    filename = "_".join(p for p in parts if p) + ".xlsx"
     return send_file(
         buf,
         as_attachment=True,
@@ -280,14 +397,20 @@ def api_sync_sheets():
     data = request.get_json(silent=True) or {}
     spreadsheet_name = str(data.get("spreadsheet_name", "")).strip()
     day = str(data.get("day", datetime.now().strftime("%Y-%m-%d"))).strip()
+    class_name = str(data.get("class_name", "")).strip()
     session = str(data.get("session", "")).strip()
 
     if not spreadsheet_name:
         return jsonify(error="Vui lòng nhập tên Google Sheet."), 400
 
-    logs = get_attendance_logs(day=day, session=session)
+    logs = get_attendance_logs(day=day, session=session, class_name=class_name)
+    worksheet_title = _safe_sheet_title(
+        f"DiemDanh_{class_name}" if class_name else "DiemDanh"
+    )
     try:
-        count = sync_logs_to_google_sheet(spreadsheet_name, logs)
+        count = sync_logs_to_google_sheet(
+            spreadsheet_name, logs, worksheet_title=worksheet_title
+        )
         return jsonify(ok=True, synced=count)
     except Exception as exc:
         return jsonify(error=str(exc)), 400

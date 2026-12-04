@@ -202,12 +202,18 @@
             <canvas id="overlayAttend" class="overlay"></canvas>
           </div>
           <div class="controls">
+            <select id="attendClass" onchange="loadTodayLogs()">
+              <option value="">-- Tất cả các lớp --</option>
+            </select>
             <input id="sessionInput" type="text" value="Buổi 1" placeholder="Tên buổi học / Môn học" onchange="loadTodayLogs()" />
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
               <input id="claheToggle" type="checkbox" checked /> Cân bằng sáng (CLAHE)
             </label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
               <input id="livenessToggle" type="checkbox" checked /> Chống giả mạo (Chớp mắt - EAR)
+            </label>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+              <input id="mirrorAttend" type="checkbox" checked onchange="setMirror(this.checked)" /> Lật gương (Mirror)
             </label>
             <button id="btnToggleAttend" class="btn" onclick="toggleAttend()">Bắt đầu điểm danh</button>
           </div>
@@ -222,7 +228,7 @@
           <div style="max-height: 400px; overflow: auto;">
             <table>
               <thead>
-                <tr><th>Mã SV</th><th>Họ tên</th><th>Buổi</th><th>Giờ</th></tr>
+                <tr><th>Mã SV</th><th>Họ tên</th><th>Lớp</th><th>Buổi</th><th>Giờ</th></tr>
               </thead>
               <tbody id="todayTable"></tbody>
             </table>
@@ -267,8 +273,12 @@
           <div class="controls">
             <input id="regCode" type="text" placeholder="Mã SV (vd: SV001)" style="width:120px;" />
             <input id="regName" type="text" placeholder="Họ và tên" style="flex:1;min-width:130px;" />
+            <input id="regClass" type="text" list="classListOptions" placeholder="Lớp học (vd: 24110CLST1)" style="width:155px;" />
             <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
               <input id="regOverwrite" type="checkbox" /> Ghi đè nếu trùng MSSV
+            </label>
+            <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
+              <input id="mirrorReg" type="checkbox" checked onchange="setMirror(this.checked)" /> Lật gương (Mirror)
             </label>
             <button id="btnEkyc" class="btn" onclick="toggleEkyc()">Bắt đầu quét eKYC</button>
             <button id="btnSaveStudent" class="btn btn-success" onclick="saveStudent()" disabled>Lưu SV (0/5)</button>
@@ -278,11 +288,16 @@
         </div>
 
         <div class="card">
-          <h2>Danh sách sinh viên đã đăng ký (<span id="studentCount">0</span>)</h2>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <h2 style="margin:0;">Danh sách sinh viên (<span id="studentCount">0</span>)</h2>
+            <select id="studentClassFilter" onchange="loadStudents()" style="padding:6px 10px;font-size:13px;">
+              <option value="">-- Tất cả các lớp --</option>
+            </select>
+          </div>
           <div style="max-height: 420px; overflow: auto;">
             <table>
               <thead>
-                <tr><th>Mã SV</th><th>Họ tên</th><th>Số mẫu</th><th>Thao tác</th></tr>
+                <tr><th>Mã SV</th><th>Họ tên</th><th>Lớp</th><th>Số mẫu</th><th>Thao tác</th></tr>
               </thead>
               <tbody id="studentTable"></tbody>
             </table>
@@ -297,6 +312,9 @@
         <h2>Nhật ký điểm danh & Xuất báo cáo</h2>
         <div class="controls" style="margin-bottom: 14px;">
           <input id="logDay" type="date" onchange="loadLogSessions().then(loadLogs)" />
+          <select id="logClass" onchange="loadLogSessions().then(loadLogs)">
+            <option value="">-- Tất cả các lớp --</option>
+          </select>
           <select id="logSession" onchange="loadLogs()">
             <option value="">-- Tất cả các buổi --</option>
           </select>
@@ -312,7 +330,7 @@
         <div style="max-height: 420px; overflow: auto;">
           <table>
             <thead>
-              <tr><th>STT</th><th>Mã SV</th><th>Họ tên</th><th>Buổi học</th><th>Ngày</th><th>Giờ</th></tr>
+              <tr><th>STT</th><th>Mã SV</th><th>Họ tên</th><th>Lớp học</th><th>Buổi học</th><th>Ngày</th><th>Giờ</th></tr>
             </thead>
             <tbody id="logTable"></tbody>
           </table>
@@ -359,6 +377,9 @@
         <h2>Kiểm thử & Điểm danh từ Video tải lên</h2>
         <div class="controls">
           <input id="vidUpload" type="file" accept="video/*" />
+          <select id="vidClass">
+            <option value="">-- Tất cả các lớp --</option>
+          </select>
           <input id="vidSession" type="text" value="Buổi 1" placeholder="Tên buổi học" />
           <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
             <input id="vidAutoMark" type="checkbox" checked /> Tự động ghi điểm danh
@@ -371,6 +392,7 @@
     </section>
   </div>
 
+  <datalist id="classListOptions"></datalist>
   <div id="toast" class="toast"></div>
 
   <script>
@@ -381,6 +403,16 @@
 
     let stream = null;
     let attending = false;
+    let mirrorCam = true;
+
+    function setMirror(enabled) {
+      mirrorCam = Boolean(enabled);
+      const tf = mirrorCam ? "scaleX(-1)" : "none";
+      videoAttend.style.transform = tf;
+      videoReg.style.transform = tf;
+      document.getElementById("mirrorAttend").checked = mirrorCam;
+      document.getElementById("mirrorReg").checked = mirrorCam;
+    }
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -394,13 +426,44 @@
       return d.toISOString().slice(0, 10);
     }
 
+    function escHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    async function loadClasses() {
+      const res = await fetch("/api/classes");
+      const data = await res.json();
+      const classes = data.classes || [];
+
+      const datalist = document.getElementById("classListOptions");
+      datalist.innerHTML = classes.map(c => `<option value="${escHtml(c)}"></option>`).join("");
+
+      const selectIds = ["attendClass", "studentClassFilter", "logClass", "vidClass"];
+      for (const id of selectIds) {
+        const sel = document.getElementById(id);
+        const prev = sel.value;
+        sel.innerHTML = '<option value="">-- Tất cả các lớp --</option>' +
+          classes.map(c => `<option value="${escHtml(c)}">${escHtml(c)}</option>`).join("");
+        if (classes.includes(prev)) {
+          sel.value = prev;
+        }
+      }
+    }
+
     function switchTab(name, btn) {
       document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
       document.getElementById("tab-" + name).classList.add("active");
       btn.classList.add("active");
-      if (name === "register") loadStudents();
-      if (name === "logs") loadLogSessions().then(loadLogs);
+      if (name === "attend") loadClasses().then(loadTodayLogs);
+      if (name === "register") loadClasses().then(loadStudents);
+      if (name === "logs") loadClasses().then(loadLogSessions).then(loadLogs);
+      if (name === "pipeline") loadClasses();
     }
 
     async function initCamera() {
@@ -421,8 +484,10 @@
       captureCanvas.height = h;
       const ctx = captureCanvas.getContext("2d");
       ctx.save();
-      ctx.translate(w, 0);
-      ctx.scale(-1, 1);
+      if (mirrorCam) {
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+      }
       ctx.drawImage(videoEl, 0, 0, w, h);
       ctx.restore();
       return captureCanvas.toDataURL("image/jpeg", 0.85);
@@ -448,7 +513,10 @@
         let color = "#ef4444"; // Đỏ: Unknown
         let label = "Unknown";
         if (r.code) {
-          if (r.marked) {
+          if (r.wrong_class) {
+            color = "#9333ea"; // Tím: Sai lớp học
+            label = `${r.code} - ${r.name} | SAI LỚP (${r.class_name || "Chưa phân lớp"})`;
+          } else if (r.marked) {
             color = "#22c55e"; // Xanh lá: Đã điểm danh thành công
             label = `${r.code} - ${r.name} | ĐÃ ĐIỂM DANH ✓`;
           } else {
@@ -494,6 +562,7 @@
 
     async function recognizeLoop() {
       if (!attending) return;
+      const class_name = document.getElementById("attendClass").value.trim();
       const session = document.getElementById("sessionInput").value.trim() || "Buổi 1";
       const enhance = document.getElementById("claheToggle").checked;
       const liveness = document.getElementById("livenessToggle").checked;
@@ -502,7 +571,7 @@
         const res = await fetch("/api/recognize", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image, session, enhance, liveness })
+          body: JSON.stringify({ image, class_name, session, enhance, liveness })
         });
         const data = await res.json();
         if (res.ok && attending) {
@@ -524,6 +593,10 @@
             if (!r.code) {
               ring.setAttribute("stroke", "#ef4444");
               document.getElementById("attendStatus").textContent = "Khuôn mặt chưa đăng ký (Unknown).";
+            } else if (r.wrong_class) {
+              ring.setAttribute("stroke", "#9333ea");
+              document.getElementById("attendStatus").textContent =
+                `${r.code} - ${r.name}: Thuộc lớp "${r.class_name || "Chưa phân lớp"}", không thuộc lớp đang điểm danh "${class_name}".`;
             } else if (r.marked) {
               ring.setAttribute("stroke", "#22c55e");
               document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Đã điểm danh thành công.`;
@@ -632,7 +705,7 @@
         const res = await fetch("/api/check-pose", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image: img, pose: pose.key })
+          body: JSON.stringify({ image: img, pose: pose.key, mirrored: mirrorCam })
         });
         const data = await res.json();
         if (!ekycRunning) return;
@@ -697,11 +770,12 @@
     async function saveStudent() {
       const code = document.getElementById("regCode").value.trim();
       const name = document.getElementById("regName").value.trim();
+      const class_name = document.getElementById("regClass").value.trim();
       const statusEl = document.getElementById("regStatus");
       const saveBtn = document.getElementById("btnSaveStudent");
 
-      if (!code || !name) {
-        statusEl.textContent = "Vui lòng nhập đầy đủ Mã SV và Họ tên.";
+      if (!code || !name || !class_name) {
+        statusEl.textContent = "Vui lòng nhập đầy đủ Mã SV, Họ tên và Lớp học.";
         return;
       }
       const images = capturedPoses.filter((im, i) => im && poseReports[i] && poseReports[i].face_count >= 1);
@@ -717,11 +791,11 @@
         const res = await fetch("/api/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, name, images, overwrite })
+          body: JSON.stringify({ code, name, class_name, images, overwrite })
         });
         const data = await res.json();
         if (res.ok) {
-          statusEl.textContent = `Đăng ký thành công ${code} - ${name} (${data.saved} mẫu hợp lệ).`;
+          statusEl.textContent = `Đăng ký thành công ${code} - ${name} (Lớp ${class_name}, ${data.saved} mẫu hợp lệ).`;
           document.getElementById("regCode").value = "";
           document.getElementById("regName").value = "";
           capturedPoses = [null, null, null, null, null];
@@ -729,6 +803,7 @@
           activePoseIdx = 0;
           setOvalProgress(0);
           renderPoseGrid();
+          await loadClasses();
           loadStudents();
         } else {
           statusEl.textContent = "Lỗi: " + data.error;
@@ -741,16 +816,21 @@
     }
 
     async function loadStudents() {
-      const res = await fetch("/api/students");
+      const class_name = document.getElementById("studentClassFilter").value.trim();
+      const url = class_name
+        ? `/api/students?class_name=${encodeURIComponent(class_name)}`
+        : "/api/students";
+      const res = await fetch(url);
       const data = await res.json();
       const tbody = document.getElementById("studentTable");
       document.getElementById("studentCount").textContent = data.students.length;
       tbody.innerHTML = data.students.map(s => `
         <tr>
-          <td>${s.code}</td>
-          <td>${s.name}</td>
+          <td>${escHtml(s.code)}</td>
+          <td>${escHtml(s.name)}</td>
+          <td>${escHtml(s.class_name || "-")}</td>
           <td><span class="badge">${s.sample_count} ảnh</span></td>
-          <td><button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" onclick="removeStudent('${s.code}')">Xóa</button></td>
+          <td><button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-code="${escHtml(s.code)}" onclick="removeStudent(this.dataset.code)">Xóa</button></td>
         </tr>
       `).join("");
     }
@@ -758,37 +838,47 @@
     async function removeStudent(code) {
       if (!confirm(`Xóa sinh viên ${code}?`)) return;
       await fetch(`/api/students/${encodeURIComponent(code)}`, { method: "DELETE" });
+      await loadClasses();
       loadStudents();
     }
 
     async function resetAttendanceLogs() {
-      if (!confirm("Xóa toàn bộ lịch sử điểm danh đã lưu?")) return;
-      const res = await fetch("/api/log", { method: "DELETE" });
+      const class_name = document.getElementById("attendClass").value.trim();
+      const msg = class_name
+        ? `Xóa lịch sử điểm danh của lớp "${class_name}"?`
+        : "Xóa toàn bộ lịch sử điểm danh đã lưu?";
+      if (!confirm(msg)) return;
+      const url = class_name
+        ? `/api/log?class_name=${encodeURIComponent(class_name)}`
+        : "/api/log";
+      const res = await fetch(url, { method: "DELETE" });
       if (res.ok) {
         await loadTodayLogs();
-        showToast("Đã xóa toàn bộ lịch sử điểm danh!");
+        showToast(class_name ? `Đã xóa lịch sử điểm danh lớp ${class_name}!` : "Đã xóa toàn bộ lịch sử điểm danh!");
       }
     }
 
     async function loadTodayLogs() {
+      const class_name = document.getElementById("attendClass").value.trim();
       const session = document.getElementById("sessionInput").value.trim();
-      const url = `/api/log?day=${todayStr()}&session=${encodeURIComponent(session)}`;
+      const url = `/api/log?day=${todayStr()}&class_name=${encodeURIComponent(class_name)}&session=${encodeURIComponent(session)}`;
       const res = await fetch(url);
       const data = await res.json();
       document.getElementById("todayCount").textContent = data.rows.length;
       document.getElementById("todayTable").innerHTML = data.rows.map(r => `
-        <tr><td>${r.code}</td><td>${r.name}</td><td>${r.session}</td><td>${r.time}</td></tr>
+        <tr><td>${escHtml(r.code)}</td><td>${escHtml(r.name)}</td><td>${escHtml(r.class_name || "-")}</td><td>${escHtml(r.session)}</td><td>${escHtml(r.time)}</td></tr>
       `).join("");
     }
 
     async function loadLogSessions() {
       const day = document.getElementById("logDay").value || todayStr();
+      const class_name = document.getElementById("logClass").value.trim();
       const select = document.getElementById("logSession");
       const prev = select.value;
-      const res = await fetch(`/api/sessions?day=${encodeURIComponent(day)}`);
+      const res = await fetch(`/api/sessions?day=${encodeURIComponent(day)}&class_name=${encodeURIComponent(class_name)}`);
       const data = await res.json();
       select.innerHTML = '<option value="">-- Tất cả các buổi --</option>' +
-        data.sessions.map(s => `<option value="${s}">${s}</option>`).join("");
+        data.sessions.map(s => `<option value="${escHtml(s)}">${escHtml(s)}</option>`).join("");
       if (data.sessions.includes(prev)) {
         select.value = prev;
       }
@@ -796,28 +886,31 @@
 
     async function loadLogs() {
       const day = document.getElementById("logDay").value || todayStr();
+      const class_name = document.getElementById("logClass").value.trim();
       const session = document.getElementById("logSession").value.trim();
-      const res = await fetch(`/api/log?day=${encodeURIComponent(day)}&session=${encodeURIComponent(session)}`);
+      const res = await fetch(`/api/log?day=${encodeURIComponent(day)}&class_name=${encodeURIComponent(class_name)}&session=${encodeURIComponent(session)}`);
       const data = await res.json();
       document.getElementById("logTable").innerHTML = data.rows.map((r, i) => `
-        <tr><td>${i + 1}</td><td>${r.code}</td><td>${r.name}</td><td>${r.session}</td><td>${r.day}</td><td>${r.time}</td></tr>
+        <tr><td>${i + 1}</td><td>${escHtml(r.code)}</td><td>${escHtml(r.name)}</td><td>${escHtml(r.class_name || "-")}</td><td>${escHtml(r.session)}</td><td>${escHtml(r.day)}</td><td>${escHtml(r.time)}</td></tr>
       `).join("");
     }
 
     function downloadExcel() {
       const day = document.getElementById("logDay").value || todayStr();
+      const class_name = document.getElementById("logClass").value.trim();
       const session = document.getElementById("logSession").value.trim();
-      window.location.href = `/export?day=${encodeURIComponent(day)}&session=${encodeURIComponent(session)}`;
+      window.location.href = `/export?day=${encodeURIComponent(day)}&class_name=${encodeURIComponent(class_name)}&session=${encodeURIComponent(session)}`;
     }
 
     async function syncGoogleSheet() {
       const spreadsheet_name = document.getElementById("sheetName").value.trim();
       const day = document.getElementById("logDay").value || todayStr();
+      const class_name = document.getElementById("logClass").value.trim();
       const session = document.getElementById("logSession").value.trim();
       const res = await fetch("/api/sync-sheets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ spreadsheet_name, day, session })
+        body: JSON.stringify({ spreadsheet_name, day, class_name, session })
       });
       const data = await res.json();
       if (res.ok) {
@@ -865,6 +958,7 @@
       }
       const fd = new FormData();
       fd.append("file", fileInput.files[0]);
+      fd.append("class_name", document.getElementById("vidClass").value.trim());
       fd.append("session", document.getElementById("vidSession").value.trim() || "Buổi 1");
       fd.append("auto_mark", document.getElementById("vidAutoMark").checked);
 
@@ -876,7 +970,7 @@
         return;
       }
       const names = data.recognized.length
-        ? data.recognized.map(r => `${r.code} - ${r.name} (${r.hits} lần)`).join(", ")
+        ? data.recognized.map(r => `${r.code} - ${r.name}${r.class_name ? ` [${r.class_name}]` : ""}${r.wrong_class ? " (Sai lớp)" : ""} (${r.hits} lần)`).join(", ")
         : "Không nhận dạng được sinh viên nào đã đăng ký";
       document.getElementById("vidStatus").textContent =
         `Đã xử lý ${data.sampled_frames} frame mẫu (${data.avg_ms} ms/frame ~ ${data.avg_fps} FPS). Nhận dạng: ${names}`;
@@ -889,8 +983,10 @@
     document.getElementById("logDay").value = todayStr();
     renderPoseGrid();
     initCamera();
-    loadTodayLogs();
-    loadStudents();
+    loadClasses().then(() => {
+      loadTodayLogs();
+      loadStudents();
+    });
   </script>
 </body>
 </html>

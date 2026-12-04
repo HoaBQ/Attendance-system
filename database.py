@@ -15,14 +15,21 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    """Lấy tập tên cột hiện có của một bảng SQLite."""
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {r["name"] for r in rows}
+
+
 def init_db() -> None:
-    """Khởi tạo các bảng nếu chưa tồn tại."""
+    """Khởi tạo các bảng nếu chưa tồn tại và nâng cấp schema lớp học an toàn."""
     with get_conn() as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS students (
                 code TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                class_name TEXT NOT NULL DEFAULT '',
                 encodings TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -30,30 +37,67 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS attendance (
                 code TEXT NOT NULL,
                 name TEXT NOT NULL,
+                class_name TEXT NOT NULL DEFAULT '',
                 session TEXT NOT NULL,
                 day TEXT NOT NULL,
                 time TEXT NOT NULL,
-                PRIMARY KEY (code, session, day)
+                PRIMARY KEY (code, class_name, session, day)
             );
             """
         )
 
+        # Migration an toàn cho DB cũ chưa có cột class_name ở bảng students
+        student_cols = _table_columns(conn, "students")
+        if "class_name" not in student_cols:
+            conn.execute(
+                "ALTER TABLE students ADD COLUMN class_name TEXT NOT NULL DEFAULT ''"
+            )
 
-def upsert_student(code: str, name: str, encodings: List[List[float]]) -> None:
-    """Thêm mới hoặc cập nhật thông tin và vector đặc trưng của sinh viên."""
+        # Migration an toàn cho DB cũ chưa có cột class_name ở bảng attendance
+        # Tạo lại bảng để cập nhật PRIMARY KEY (code, class_name, session, day)
+        att_cols = _table_columns(conn, "attendance")
+        if "class_name" not in att_cols:
+            conn.executescript(
+                """
+                CREATE TABLE attendance_new (
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    class_name TEXT NOT NULL DEFAULT '',
+                    session TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    time TEXT NOT NULL,
+                    PRIMARY KEY (code, class_name, session, day)
+                );
+
+                INSERT OR IGNORE INTO attendance_new (code, name, class_name, session, day, time)
+                SELECT a.code, a.name, COALESCE(s.class_name, ''), a.session, a.day, a.time
+                FROM attendance a
+                LEFT JOIN students s ON s.code = a.code;
+
+                DROP TABLE attendance;
+                ALTER TABLE attendance_new RENAME TO attendance;
+                """
+            )
+
+
+def upsert_student(
+    code: str, name: str, class_name: str, encodings: List[List[float]]
+) -> None:
+    """Thêm mới hoặc cập nhật thông tin, lớp học và vector đặc trưng của sinh viên."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     payload = json.dumps(encodings)
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO students (code, name, encodings, created_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO students (code, name, class_name, encodings, created_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(code) DO UPDATE SET
                 name = excluded.name,
+                class_name = excluded.class_name,
                 encodings = excluded.encodings,
                 created_at = excluded.created_at
             """,
-            (code, name, payload, now_str),
+            (code, name, class_name, payload, now_str),
         )
 
 
@@ -61,17 +105,33 @@ def get_student(code: str) -> dict | None:
     """Kiểm tra sinh viên theo mã số, trả về dict nếu tồn tại."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT code, name, created_at FROM students WHERE code = ?", (code,)
+            "SELECT code, name, class_name, created_at FROM students WHERE code = ?",
+            (code,),
         ).fetchone()
     return dict(row) if row else None
 
 
-def list_students() -> List[dict]:
-    """Lấy danh sách sinh viên (không trả về toàn bộ vector encoding)."""
+def list_students(class_name: str = "") -> List[dict]:
+    """Lấy danh sách sinh viên (tùy chọn lọc theo lớp học)."""
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT code, name, encodings, created_at FROM students ORDER BY code"
-        ).fetchall()
+        if class_name:
+            rows = conn.execute(
+                """
+                SELECT code, name, class_name, encodings, created_at
+                FROM students
+                WHERE class_name = ?
+                ORDER BY code
+                """,
+                (class_name,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT code, name, class_name, encodings, created_at
+                FROM students
+                ORDER BY class_name ASC, code ASC
+                """
+            ).fetchall()
     result = []
     for r in rows:
         encs = json.loads(r["encodings"])
@@ -79,11 +139,26 @@ def list_students() -> List[dict]:
             {
                 "code": r["code"],
                 "name": r["name"],
+                "class_name": r["class_name"],
                 "sample_count": len(encs),
                 "created_at": r["created_at"],
             }
         )
     return result
+
+
+def list_classes() -> List[str]:
+    """Lấy danh sách các lớp học hiện có từ bảng sinh viên và lịch sử điểm danh."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT class_name FROM students WHERE TRIM(class_name) != ''
+            UNION
+            SELECT DISTINCT class_name FROM attendance WHERE TRIM(class_name) != ''
+            ORDER BY class_name ASC
+            """
+        ).fetchall()
+    return [r["class_name"] for r in rows]
 
 
 def delete_student(code: str) -> bool:
@@ -93,87 +168,106 @@ def delete_student(code: str) -> bool:
         return cur.rowcount > 0
 
 
-def load_all_encodings() -> Tuple[List[List[float]], List[Tuple[str, str]]]:
-    """Đọc toàn bộ encoding và thông tin (code, name) để nạp vào bộ nhớ."""
+def load_all_encodings() -> Tuple[List[List[float]], List[Tuple[str, str, str]]]:
+    """Đọc toàn bộ encoding và thông tin (code, name, class_name) để nạp vào bộ nhớ."""
     known_enc: List[List[float]] = []
-    known_info: List[Tuple[str, str]] = []
+    known_info: List[Tuple[str, str, str]] = []
     with get_conn() as conn:
-        rows = conn.execute("SELECT code, name, encodings FROM students").fetchall()
+        rows = conn.execute(
+            "SELECT code, name, class_name, encodings FROM students"
+        ).fetchall()
     for r in rows:
         encs = json.loads(r["encodings"])
         for e in encs:
             known_enc.append(e)
-            known_info.append((r["code"], r["name"]))
+            known_info.append((r["code"], r["name"], r["class_name"]))
     return known_enc, known_info
 
 
-def is_attendance_marked(code: str, session: str) -> bool:
-    """Kiểm tra sinh viên đã điểm danh trong buổi học và ngày hôm nay chưa."""
+def is_attendance_marked(code: str, session: str, class_name: str = "") -> bool:
+    """Kiểm tra sinh viên đã điểm danh trong lớp, buổi học và ngày hôm nay chưa."""
     day = datetime.now().strftime("%Y-%m-%d")
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT 1 FROM attendance WHERE code = ? AND session = ? AND day = ?",
-            (code, session, day),
+            """
+            SELECT 1 FROM attendance
+            WHERE code = ? AND class_name = ? AND session = ? AND day = ?
+            """,
+            (code, class_name, session, day),
         ).fetchone()
     return row is not None
 
 
-def mark_attendance(code: str, name: str, session: str) -> bool:
-    """Ghi nhận điểm danh theo buổi học và ngày. Trả về True nếu là lần đầu."""
+def mark_attendance(code: str, name: str, class_name: str, session: str) -> bool:
+    """Ghi nhận điểm danh theo lớp học, buổi học và ngày. Trả về True nếu là lần đầu."""
     now = datetime.now()
     day = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H:%M:%S")
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT OR IGNORE INTO attendance (code, name, session, day, time) VALUES (?, ?, ?, ?, ?)",
-            (code, name, session, day, time_str),
+            """
+            INSERT OR IGNORE INTO attendance (code, name, class_name, session, day, time)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (code, name, class_name, session, day, time_str),
         )
         return cur.rowcount == 1
 
 
-def get_attendance_logs(day: str, session: str = "") -> List[dict]:
-    """Lấy danh sách điểm danh theo ngày và (tùy chọn) theo buổi học."""
+def get_attendance_logs(
+    day: str, session: str = "", class_name: str = ""
+) -> List[dict]:
+    """Lấy danh sách điểm danh theo ngày và (tùy chọn) theo lớp học, buổi học."""
+    clauses = ["day = ?"]
+    params: list[str] = [day]
+    if class_name:
+        clauses.append("class_name = ?")
+        params.append(class_name)
+    if session:
+        clauses.append("session = ?")
+        params.append(session)
+
+    where_sql = " AND ".join(clauses)
     with get_conn() as conn:
-        if session:
-            rows = conn.execute(
-                """
-                SELECT code, name, session, day, time
-                FROM attendance
-                WHERE day = ? AND session = ?
-                ORDER BY time ASC
-                """,
-                (day, session),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT code, name, session, day, time
-                FROM attendance
-                WHERE day = ?
-                ORDER BY session ASC, time ASC
-                """,
-                (day,),
-            ).fetchall()
+        rows = conn.execute(
+            f"""
+            SELECT code, name, class_name, session, day, time
+            FROM attendance
+            WHERE {where_sql}
+            ORDER BY class_name ASC, session ASC, time ASC
+            """,
+            tuple(params),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
-def list_sessions(day: str = "") -> List[str]:
-    """Lấy danh sách các buổi học đã có dữ liệu điểm danh (tùy chọn lọc theo ngày)."""
+def list_sessions(day: str = "", class_name: str = "") -> List[str]:
+    """Lấy danh sách các buổi học đã có dữ liệu điểm danh (tùy chọn lọc theo ngày, lớp)."""
+    clauses = []
+    params: list[str] = []
+    if day:
+        clauses.append("day = ?")
+        params.append(day)
+    if class_name:
+        clauses.append("class_name = ?")
+        params.append(class_name)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_conn() as conn:
-        if day:
-            rows = conn.execute(
-                "SELECT DISTINCT session FROM attendance WHERE day = ? ORDER BY session ASC",
-                (day,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT DISTINCT session FROM attendance ORDER BY session ASC"
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT DISTINCT session FROM attendance {where_sql} ORDER BY session ASC",
+            tuple(params),
+        ).fetchall()
     return [r["session"] for r in rows]
 
 
-def clear_attendance_logs() -> int:
-    """Xóa toàn bộ lịch sử điểm danh đã lưu. Trả về số bản ghi đã xóa."""
+def clear_attendance_logs(class_name: str = "") -> int:
+    """Xóa lịch sử điểm danh (toàn bộ hoặc theo 1 lớp học). Trả về số bản ghi đã xóa."""
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM attendance")
+        if class_name:
+            cur = conn.execute(
+                "DELETE FROM attendance WHERE class_name = ?", (class_name,)
+            )
+        else:
+            cur = conn.execute("DELETE FROM attendance")
         return cur.rowcount

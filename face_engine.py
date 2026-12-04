@@ -27,9 +27,9 @@ class FaceEngine:
 
         self._lock = threading.Lock()
         self._known_enc: List[np.ndarray] = []
-        self._known_info: List[Tuple[str, str]] = []
-        self._streaks: Dict[Tuple[str, str], int] = {}
-        self._liveness_state: Dict[Tuple[str, str], dict] = {}
+        self._known_info: List[Tuple[str, str, str]] = []
+        self._streaks: Dict[Tuple[str, str, str], int] = {}
+        self._liveness_state: Dict[Tuple[str, str, str], dict] = {}
 
     def reload(self) -> int:
         """Nạp lại toàn bộ vector khuôn mặt từ SQLite vào bộ nhớ."""
@@ -155,23 +155,25 @@ class FaceEngine:
             "warnings": warnings,
         }
 
-    def _match_encoding(self, enc: np.ndarray) -> Tuple[Optional[str], str, Optional[float]]:
+    def _match_encoding(
+        self, enc: np.ndarray
+    ) -> Tuple[Optional[str], str, str, Optional[float]]:
         """So khớp một vector 128 chiều với dữ liệu đã đăng ký."""
         with self._lock:
             known_enc = list(self._known_enc)
             known_info = list(self._known_info)
 
         if not known_enc:
-            return None, "Unknown", None
+            return None, "Unknown", "", None
 
         distances = face_recognition.face_distance(known_enc, enc)
         best_idx = int(np.argmin(distances))
         best_dist = float(distances[best_idx])
         if best_dist <= self.tolerance:
-            code, name = known_info[best_idx]
+            code, name, class_name = known_info[best_idx]
             # Kiểm tra thêm trung bình 2 mẫu gần nhất của cùng sinh viên để tránh khớp nhầm bởi 1 góc ngoại lai
             person_dists = sorted(
-                float(d) for d, (c, _) in zip(distances, known_info) if c == code
+                float(d) for d, (c, _, _) in zip(distances, known_info) if c == code
             )
             top2_avg = (
                 sum(person_dists[:2]) / 2.0
@@ -179,8 +181,8 @@ class FaceEngine:
                 else person_dists[0]
             )
             if top2_avg <= self.tolerance + 0.03:
-                return code, name, round(best_dist, 3)
-        return None, "Unknown", round(best_dist, 3)
+                return code, name, class_name, round(best_dist, 3)
+        return None, "Unknown", "", round(best_dist, 3)
 
     @staticmethod
     def _eye_aspect_ratio(pts: List[Tuple[int, int]]) -> float:
@@ -203,21 +205,30 @@ class FaceEngine:
         return round((cls._eye_aspect_ratio(left) + cls._eye_aspect_ratio(right)) / 2.0, 3)
 
     def recognize_frame(
-        self, rgb_img: np.ndarray, session: str, require_liveness: bool = True
+        self,
+        rgb_img: np.ndarray,
+        session: str,
+        class_name: str = "",
+        require_liveness: bool = True,
     ) -> Tuple[List[dict], int, int]:
         """
         Phát hiện và nhận dạng 1 khuôn mặt chính (lớn nhất) trong khung hình.
+        Nếu class_name được chọn và sinh viên thuộc lớp khác, gắn cờ wrong_class=True và không xác nhận điểm danh.
         Nếu require_liveness=True, yêu cầu phát hiện chớp mắt (EAR) để xác nhận người thật.
         """
         locs = face_recognition.face_locations(rgb_img, model="hog")
         results: List[dict] = []
 
         if not locs:
-            # Mất mặt khỏi khung hình -> reset trạng thái liveness của session để chống gian lận
+            # Mất mặt khỏi khung hình -> reset trạng thái liveness của (class_name, session) để chống gian lận
             with self._lock:
-                for k in [k for k in self._liveness_state if k[0] == session]:
+                for k in [
+                    k for k in self._liveness_state if k[0] == class_name and k[1] == session
+                ]:
                     del self._liveness_state[k]
-                for k in [k for k in self._streaks if k[0] == session]:
+                for k in [
+                    k for k in self._streaks if k[0] == class_name and k[1] == session
+                ]:
                     del self._streaks[k]
             h, w = rgb_img.shape[:2]
             return results, w, h
@@ -230,18 +241,25 @@ class FaceEngine:
         if encs:
             enc = encs[0]
             top, right, bottom, left = best_box
-            code, name, distance = self._match_encoding(enc)
+            code, name, student_class, distance = self._match_encoding(enc)
             ear = self._compute_avg_ear(landmarks_list[0]) if landmarks_list else None
             confirmed = False
             blinked = False
             streak = 0
             liveness_phase = "WAIT_OPEN"
+            wrong_class = bool(
+                code is not None and class_name and student_class != class_name
+            )
 
-            if code is not None:
-                key = (session, code)
+            if code is not None and not wrong_class:
+                key = (class_name, session, code)
                 with self._lock:
                     # Nếu đổi sang người khác, xóa trạng thái cũ của người trước
-                    for k in [k for k in self._liveness_state if k[0] == session and k != key]:
+                    for k in [
+                        k
+                        for k in self._liveness_state
+                        if k[0] == class_name and k[1] == session and k != key
+                    ]:
                         del self._liveness_state[k]
 
                     streak = self._streaks.get(key, 0) + 1
@@ -279,6 +297,8 @@ class FaceEngine:
                     "box": [top, right, bottom, left],
                     "code": code,
                     "name": name,
+                    "class_name": student_class,
+                    "wrong_class": wrong_class,
                     "distance": distance,
                     "ear": ear,
                     "blinked": blinked,
@@ -291,7 +311,9 @@ class FaceEngine:
         h, w = rgb_img.shape[:2]
         return results, w, h
 
-    def check_ekyc_pose(self, data_url: str, target_pose: str) -> dict:
+    def check_ekyc_pose(
+        self, data_url: str, target_pose: str, mirrored: bool = True
+    ) -> dict:
         """
         Kiểm tra khung hình eKYC kiểu app ngân hàng cho 5 góc:
         'straight' (thẳng), 'left' (trái), 'right' (phải), 'up' (ngẩng nhẹ), 'down' (cúi nhẹ).
@@ -358,9 +380,10 @@ class FaceEngine:
         chin_y = float(chin[8][1])
         pitch_ratio = (nose_y - eye_y) / max(1.0, chin_y - eye_y)
 
-        # Lưu ý: Video hiển thị trên UI được lật gương (scaleX(-1)), ảnh gửi lên chưa lật:
-        # - Người dùng quay sang TRÁI trên màn hình -> trong ảnh raw mũi lệch phải -> yaw_ratio > 1.28
-        # - Người dùng quay sang PHẢI trên màn hình -> trong ảnh raw mũi lệch trái -> yaw_ratio < 0.78
+        # Khi ảnh đã lật gương (mirrored=True, giống soi gương):
+        # - Quay sang TRÁI -> mũi lệch trái -> d_left nhỏ -> yaw_ratio < 0.78
+        # - Quay sang PHẢI -> mũi lệch phải -> d_left lớn -> yaw_ratio > 1.28
+        # Khi ảnh chưa lật (mirrored=False): ngược lại.
         matched = False
         msg = "Giữ yên tư thế..."
 
@@ -369,11 +392,11 @@ class FaceEngine:
             if not matched:
                 msg = "Hãy nhìn THẲNG vào chính giữa camera"
         elif target_pose == "left":
-            matched = yaw_ratio > 1.28
+            matched = (yaw_ratio < 0.78) if mirrored else (yaw_ratio > 1.28)
             if not matched:
                 msg = "Quay nhẹ mặt sang TRÁI thêm chút nữa"
         elif target_pose == "right":
-            matched = yaw_ratio < 0.78
+            matched = (yaw_ratio > 1.28) if mirrored else (yaw_ratio < 0.78)
             if not matched:
                 msg = "Quay nhẹ mặt sang PHẢI thêm chút nữa"
         elif target_pose == "up":
@@ -426,7 +449,7 @@ class FaceEngine:
         result_vis = prep_bgr.copy()
         faces = []
         for (top, right, bottom, left), enc in zip(locs, encs):
-            code, name, dist = self._match_encoding(enc)
+            code, name, student_class, dist = self._match_encoding(enc)
             color = (34, 197, 94) if code else (0, 0, 239)
             label = f"{code} - {name} ({dist})" if code else f"Unknown ({dist})"
             cv2.rectangle(result_vis, (left, top), (right, bottom), color, 2)
@@ -441,7 +464,9 @@ class FaceEngine:
                 1,
                 cv2.LINE_AA,
             )
-            faces.append({"code": code, "name": name, "distance": dist})
+            faces.append(
+                {"code": code, "name": name, "class_name": student_class, "distance": dist}
+            )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         fps = 1000.0 / elapsed_ms if elapsed_ms > 0 else 0.0
@@ -483,7 +508,13 @@ class FaceEngine:
                         if f["code"]:
                             entry = recognized_summary.setdefault(
                                 f["code"],
-                                {"code": f["code"], "name": f["name"], "hits": 0, "best_dist": f["distance"]},
+                                {
+                                    "code": f["code"],
+                                    "name": f["name"],
+                                    "class_name": f.get("class_name", ""),
+                                    "hits": 0,
+                                    "best_dist": f["distance"],
+                                },
                             )
                             entry["hits"] += 1
                             if f["distance"] is not None and f["distance"] < entry["best_dist"]:
