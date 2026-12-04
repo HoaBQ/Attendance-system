@@ -400,6 +400,10 @@
     const videoReg = document.getElementById("videoReg");
     const overlayAttend = document.getElementById("overlayAttend");
     const captureCanvas = document.createElement("canvas");
+    const lumaCanvas = document.createElement("canvas");
+    lumaCanvas.width = 32;
+    lumaCanvas.height = 24;
+    let camBrightnessGain = 1.0;
 
     let stream = null;
     let attending = false;
@@ -477,13 +481,35 @@
       }
     }
 
+    function updateAutoBrightness(videoEl) {
+      if (!videoEl || !videoEl.videoWidth) return camBrightnessGain;
+      const lctx = lumaCanvas.getContext("2d", { willReadFrequently: true });
+      lctx.drawImage(videoEl, 0, 0, 32, 24);
+      const data = lctx.getImageData(0, 0, 32, 24).data;
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      }
+      const avgLuma = sum / (32 * 24);
+      const targetGain = avgLuma < 110
+        ? Math.min(1.65, Math.max(1.0, 118 / Math.max(25, avgLuma)))
+        : 1.0;
+      camBrightnessGain = camBrightnessGain * 0.65 + targetGain * 0.35;
+      const filterCss = camBrightnessGain > 1.03 ? `brightness(${camBrightnessGain.toFixed(2)})` : "none";
+      videoAttend.style.filter = filterCss;
+      videoReg.style.filter = filterCss;
+      return camBrightnessGain;
+    }
+
     function grabFrame(videoEl) {
       const w = videoEl.videoWidth || 640;
       const h = videoEl.videoHeight || 480;
+      const gain = updateAutoBrightness(videoEl);
       captureCanvas.width = w;
       captureCanvas.height = h;
       const ctx = captureCanvas.getContext("2d");
       ctx.save();
+      ctx.filter = gain > 1.03 ? `brightness(${gain.toFixed(2)})` : "none";
       if (mirrorCam) {
         ctx.translate(w, 0);
         ctx.scale(-1, 1);
@@ -523,9 +549,13 @@
             color = "#f59e0b"; // Cam: Nhận ra mặt, đang chờ chớp mắt
             const earTxt = r.ear !== null && r.ear !== undefined ? ` EAR=${r.ear}` : "";
             const livenessOn = document.getElementById("livenessToggle").checked;
-            label = livenessOn
-              ? `${r.code} - ${r.name} | Hãy CHỚP MẮT (${earTxt.trim()})`
-              : `${r.code} - ${r.name} | Đang xác nhận...`;
+            if (!livenessOn) {
+              label = `${r.code} - ${r.name} | Đang xác nhận...`;
+            } else if (r.liveness_phase === "WAIT_REOPEN") {
+              label = `${r.code} - ${r.name} | Mở mắt lại! (${earTxt.trim()})`;
+            } else {
+              label = `${r.code} - ${r.name} | Nhắm mắt ~0.3s rồi mở (${earTxt.trim()})`;
+            }
           }
         }
 
@@ -602,7 +632,10 @@
               document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Đã điểm danh thành công.`;
             } else {
               ring.setAttribute("stroke", "#f59e0b");
-              document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Vui lòng chớp mắt để xác nhận người thật (EAR=${r.ear}).`;
+              document.getElementById("attendStatus").textContent =
+                r.liveness_phase === "WAIT_REOPEN"
+                  ? `${r.code} - ${r.name}: Đã nhận nhắm mắt, hãy mở mắt ra để hoàn tất (EAR=${r.ear}).`
+                  : `${r.code} - ${r.name}: Hãy nhắm mắt nhẹ ~0.3 giây rồi mở ra (EAR=${r.ear}).`;
             }
           }
         }
@@ -670,10 +703,12 @@
       ekycRunning = !ekycRunning;
       const btn = document.getElementById("btnEkyc");
       if (ekycRunning) {
-        const nextEmpty = capturedPoses.findIndex(x => x === null);
-        activePoseIdx = nextEmpty !== -1 ? nextEmpty : 0;
+        capturedPoses = [null, null, null, null];
+        poseReports = [null, null, null, null];
+        activePoseIdx = 0;
         holdHits = 0;
         setOvalProgress(0);
+        renderPoseGrid();
         btn.textContent = "Dừng quét eKYC";
         btn.classList.add("btn-danger");
         ekycLoop();

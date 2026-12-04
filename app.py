@@ -109,6 +109,19 @@ def api_register():
             400,
         )
 
+    dup = engine.find_duplicate_face(encodings, exclude_code=code)
+    if dup is not None:
+        return (
+            jsonify(
+                error=(
+                    f"Khuôn mặt này đã được đăng ký cho MSSV {dup['code']} "
+                    f"({dup['name']} - {dup['class_name'] or 'Chưa phân lớp'}, d={dup['distance']}). "
+                    "Không thể dùng cùng một khuôn mặt cho 2 MSSV khác nhau."
+                )
+            ),
+            409,
+        )
+
     upsert_student(code, name, class_name, encodings)
     total_vectors = engine.reload()
     return jsonify(ok=True, saved=len(encodings), total_vectors=total_vectors)

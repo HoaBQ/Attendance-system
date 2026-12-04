@@ -53,7 +53,8 @@ class FaceEngine:
                         cfg = json.load(f)
                     thr = cfg.get("best_euclidean_threshold")
                     if isinstance(thr, (int, float)) and 0.25 <= float(thr) <= 0.65:
-                        self.tolerance = round(float(thr), 4)
+                        # Giữ trần <= 0.40 cho webcam thực tế để tránh nhận nhầm giữa 2 sinh viên khác nhau
+                        self.tolerance = round(min(0.40, float(thr)), 4)
                         self.model_source = path
                         return True
                 except Exception:
@@ -100,7 +101,16 @@ class FaceEngine:
         if enhance_light:
             lab = cv2.cvtColor(processed, cv2.COLOR_BGR2LAB)
             l_ch, a_ch, b_ch = cv2.split(lab)
-            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            mean_l = float(np.mean(l_ch))
+            # Nếu khung hình tối, tự động nâng sáng bằng hiệu chỉnh Gamma mượt trên kênh L trước khi CLAHE
+            if mean_l < 115.0:
+                gamma = max(0.45, mean_l / 120.0)
+                lut = np.array(
+                    [np.clip(((i / 255.0) ** gamma) * 255.0, 0, 255) for i in range(256)],
+                    dtype=np.uint8,
+                )
+                l_ch = cv2.LUT(l_ch, lut)
+            clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
             l_eq = clahe.apply(l_ch)
             merged = cv2.merge((l_eq, a_ch, b_ch))
             processed = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
@@ -162,12 +172,12 @@ class FaceEngine:
         locs = face_recognition.face_locations(rgb, model="hog")
 
         warnings = []
-        if brightness < 55:
+        if brightness < 30:
             warnings.append("Ảnh quá tối")
-        elif brightness > 215:
+        elif brightness > 220:
             warnings.append("Ảnh bị chói/sáng quá")
 
-        if sharpness < 45:
+        if sharpness < 40:
             warnings.append("Ảnh hơi mờ/nhòe")
 
         if len(locs) == 0:
@@ -175,7 +185,7 @@ class FaceEngine:
         elif len(locs) > 1:
             warnings.append(f"Có {len(locs)} người trong khung hình (sẽ lấy mặt lớn nhất)")
 
-        ok = len(locs) >= 1 and 55 <= brightness <= 215 and sharpness >= 45
+        ok = len(locs) >= 1 and 30 <= brightness <= 220 and sharpness >= 40
         return {
             "ok": ok,
             "face_count": len(locs),
@@ -212,6 +222,55 @@ class FaceEngine:
             if top2_avg <= self.tolerance + 0.03:
                 return code, name, class_name, round(best_dist, 3)
         return None, "Unknown", "", round(best_dist, 3)
+
+    def find_duplicate_face(
+        self, encodings: List[List[float]], exclude_code: str = ""
+    ) -> Optional[dict]:
+        """Kiểm tra bộ vector đăng ký mới có trùng khuôn mặt với MSSV khác đã có trong DB không."""
+        with self._lock:
+            known_enc = list(self._known_enc)
+            known_info = list(self._known_info)
+
+        if not known_enc or not encodings:
+            return None
+
+        filtered_enc = []
+        filtered_info = []
+        for enc, info in zip(known_enc, known_info):
+            if info[0] != exclude_code:
+                filtered_enc.append(enc)
+                filtered_info.append(info)
+
+        if not filtered_enc:
+            return None
+
+        best_match: Optional[dict] = None
+        for raw_enc in encodings:
+            vec = np.array(raw_enc, dtype=np.float64)
+            distances = face_recognition.face_distance(filtered_enc, vec)
+            best_idx = int(np.argmin(distances))
+            best_dist = float(distances[best_idx])
+            if best_dist <= self.tolerance:
+                code, name, class_name = filtered_info[best_idx]
+                person_dists = sorted(
+                    float(d)
+                    for d, (c, _, _) in zip(distances, filtered_info)
+                    if c == code
+                )
+                top2_avg = (
+                    sum(person_dists[:2]) / 2.0
+                    if len(person_dists) >= 2
+                    else person_dists[0]
+                )
+                if top2_avg <= self.tolerance + 0.03:
+                    if best_match is None or best_dist < best_match["distance"]:
+                        best_match = {
+                            "code": code,
+                            "name": name,
+                            "class_name": class_name,
+                            "distance": round(best_dist, 3),
+                        }
+        return best_match
 
     @staticmethod
     def _eye_aspect_ratio(pts: List[Tuple[int, int]]) -> float:
@@ -300,25 +359,24 @@ class FaceEngine:
                         )
                         phase = st["phase"]
                         if phase == "WAIT_OPEN":
-                            # Pha 1: Ngưỡng thích ứng (>= 0.16) để hỗ trợ người cận lâu năm / mắt nhỏ
-                            if ear >= 0.16:
-                                st["open_ear"] = max(st["open_ear"], ear)
+                            # Pha 1: Hạ ngưỡng mở mắt xuống 0.14 để người cận lâu năm / mắt nhỏ luôn vào được pha đo
+                            if ear >= 0.14:
+                                st["open_ear"] = ear
                                 st["min_ear"] = ear
                                 st["phase"] = "WAIT_CLOSE"
                         elif phase == "WAIT_CLOSE":
-                            if ear > st["open_ear"]:
-                                st["open_ear"] = ear
-                            st["min_ear"] = min(st["min_ear"], ear)
-                            # Pha 2: Nhắm mắt theo độ giảm tương đối so với open_ear của từng người
-                            close_ratio = ear <= st["open_ear"] * 0.78
-                            close_drop = (st["open_ear"] - ear) >= 0.045
+                            # Cập nhật nền open_ear bằng trung bình trượt (tránh 1 frame nhiễu làm kẹt ngưỡng quá cao)
+                            close_ratio = ear <= st["open_ear"] * 0.84
+                            close_drop = (st["open_ear"] - ear) >= 0.028
                             if close_ratio or close_drop:
+                                st["min_ear"] = ear
                                 st["phase"] = "WAIT_REOPEN"
+                            elif ear >= 0.14:
+                                st["open_ear"] = 0.75 * st["open_ear"] + 0.25 * ear
                         elif phase == "WAIT_REOPEN":
                             st["min_ear"] = min(st["min_ear"], ear)
-                            # Pha 3: Mắt mở lại gần mức open_ear ban đầu -> hoàn tất chu trình Mở -> Nhắm -> Mở
-                            reopen_target = max(st["min_ear"] + 0.03, st["open_ear"] * 0.88)
-                            if ear >= reopen_target:
+                            # Pha 3: Mắt mở lại so với đáy nhắm mắt -> hoàn tất chu trình Mở -> Nhắm -> Mở
+                            if ear >= st["min_ear"] + 0.020 or ear >= st["open_ear"] * 0.90:
                                 st["phase"] = "DONE"
 
                         liveness_phase = st["phase"]
@@ -388,8 +446,8 @@ class FaceEngine:
             return {"matched": False, "message": "Đưa mặt lại gần camera hơn một chút"}
         if not (0.28 <= cx <= 0.72 and 0.20 <= cy <= 0.80):
             return {"matched": False, "message": "Căn chỉnh khuôn mặt vào chính giữa khung Oval"}
-        if brightness < 50:
-            return {"matched": False, "message": "Ánh sáng hơi tối, vui lòng thêm sáng"}
+        if brightness < 30:
+            return {"matched": False, "message": "Ánh sáng quá tối, vui lòng thêm sáng"}
         if brightness > 220:
             return {"matched": False, "message": "Ánh sáng bị chói quá"}
         if sharpness < 35:
