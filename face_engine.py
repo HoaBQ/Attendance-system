@@ -1,6 +1,8 @@
 """Module xử lý ảnh (OpenCV) và phát hiện/nhận dạng khuôn mặt (face_recognition)."""
 
 import base64
+import json
+import os
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -20,8 +22,10 @@ class FaceEngine:
         tolerance: float = 0.40,
         max_width: int = 480,
         confirm_frames: int = 2,
+        model_config_path: Optional[str] = None,
     ) -> None:
         self.tolerance = tolerance
+        self.model_source = "default"
         self.max_width = max_width
         self.confirm_frames = confirm_frames
 
@@ -30,6 +34,31 @@ class FaceEngine:
         self._known_info: List[Tuple[str, str, str]] = []
         self._streaks: Dict[Tuple[str, str, str], int] = {}
         self._liveness_state: Dict[Tuple[str, str, str], dict] = {}
+        self.load_kaggle_config(model_config_path)
+
+    def load_kaggle_config(self, config_path: Optional[str] = None) -> bool:
+        """Tự động nạp ngưỡng tối ưu (best_euclidean_threshold) từ model_config.json đã train trên Kaggle."""
+        candidates = (
+            [config_path]
+            if config_path
+            else [
+                os.path.join("face_attendance_model", "model_config.json"),
+                "model_config.json",
+            ]
+        )
+        for path in candidates:
+            if path and os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    thr = cfg.get("best_euclidean_threshold")
+                    if isinstance(thr, (int, float)) and 0.25 <= float(thr) <= 0.65:
+                        self.tolerance = round(float(thr), 4)
+                        self.model_source = path
+                        return True
+                except Exception:
+                    continue
+        return False
 
     def reload(self) -> int:
         """Nạp lại toàn bộ vector khuôn mặt từ SQLite vào bộ nhớ."""
@@ -267,23 +296,29 @@ class FaceEngine:
 
                     if require_liveness and ear is not None:
                         st = self._liveness_state.setdefault(
-                            key, {"phase": "WAIT_OPEN", "open_ear": ear}
+                            key, {"phase": "WAIT_OPEN", "open_ear": ear, "min_ear": ear}
                         )
                         phase = st["phase"]
                         if phase == "WAIT_OPEN":
-                            # Pha 1: Phải thấy mắt mở rõ trước
-                            if ear >= 0.25:
+                            # Pha 1: Ngưỡng thích ứng (>= 0.16) để hỗ trợ người cận lâu năm / mắt nhỏ
+                            if ear >= 0.16:
                                 st["open_ear"] = max(st["open_ear"], ear)
+                                st["min_ear"] = ear
                                 st["phase"] = "WAIT_CLOSE"
                         elif phase == "WAIT_CLOSE":
                             if ear > st["open_ear"]:
                                 st["open_ear"] = ear
-                            # Pha 2: Mắt nhắm xuống rõ rệt so với lúc mở
-                            if ear < 0.21 or (st["open_ear"] - ear >= 0.07):
+                            st["min_ear"] = min(st["min_ear"], ear)
+                            # Pha 2: Nhắm mắt theo độ giảm tương đối so với open_ear của từng người
+                            close_ratio = ear <= st["open_ear"] * 0.78
+                            close_drop = (st["open_ear"] - ear) >= 0.045
+                            if close_ratio or close_drop:
                                 st["phase"] = "WAIT_REOPEN"
                         elif phase == "WAIT_REOPEN":
-                            # Pha 3: Mắt mở lại -> hoàn tất chu trình Mở -> Nhắm -> Mở
-                            if ear >= 0.24:
+                            st["min_ear"] = min(st["min_ear"], ear)
+                            # Pha 3: Mắt mở lại gần mức open_ear ban đầu -> hoàn tất chu trình Mở -> Nhắm -> Mở
+                            reopen_target = max(st["min_ear"] + 0.03, st["open_ear"] * 0.88)
+                            if ear >= reopen_target:
                                 st["phase"] = "DONE"
 
                         liveness_phase = st["phase"]
@@ -403,10 +438,6 @@ class FaceEngine:
             matched = pitch_ratio < 0.34 and 0.72 <= yaw_ratio <= 1.38
             if not matched:
                 msg = "Ngẩng nhẹ đầu LÊN trên một chút"
-        elif target_pose == "down":
-            matched = pitch_ratio > 0.50 and 0.72 <= yaw_ratio <= 1.38
-            if not matched:
-                msg = "Cúi nhẹ đầu XUỐNG dưới một chút"
 
         return {
             "matched": matched,

@@ -241,7 +241,7 @@
     <section id="tab-register" class="panel">
       <div class="grid">
         <div class="card">
-          <h2>Đăng ký khuôn mặt (eKYC 5 góc)</h2>
+          <h2>Đăng ký khuôn mặt (eKYC 4 góc)</h2>
           <div class="video-wrap">
             <video id="videoReg" autoplay playsinline muted style="transform: scaleX(-1);"></video>
             <!-- Khung Oval + Vòng load màu xanh kiểu App Ngân hàng -->
@@ -281,10 +281,10 @@
               <input id="mirrorReg" type="checkbox" checked onchange="setMirror(this.checked)" /> Lật gương (Mirror)
             </label>
             <button id="btnEkyc" class="btn" onclick="toggleEkyc()">Bắt đầu quét eKYC</button>
-            <button id="btnSaveStudent" class="btn btn-success" onclick="saveStudent()" disabled>Lưu SV (0/5)</button>
+            <button id="btnSaveStudent" class="btn btn-success" onclick="saveStudent()" disabled>Lưu SV (0/4)</button>
           </div>
-          <div id="poseGrid" style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:12px;"></div>
-          <div id="regStatus" class="status-box">Hệ thống tự động kiểm tra góc mặt, độ sáng, độ nét và load vòng xanh để chụp 5 góc.</div>
+          <div id="poseGrid" style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:12px;"></div>
+          <div id="regStatus" class="status-box">Hệ thống tự động kiểm tra góc mặt, độ sáng, độ nét và load vòng xanh để chụp 4 góc.</div>
         </div>
 
         <div class="card">
@@ -616,12 +616,11 @@
       { key: "straight", label: "1. Thẳng", icon: "🙂", hint: "Đưa mặt vào khung Oval & Nhìn THẲNG" },
       { key: "left", label: "2. Trái", icon: "⬅️", hint: "Quay nhẹ mặt sang TRÁI" },
       { key: "right", label: "3. Phải", icon: "➡️", hint: "Quay nhẹ mặt sang PHẢI" },
-      { key: "up", label: "4. Ngẩng", icon: "⬆️", hint: "Ngẩng nhẹ đầu LÊN trên" },
-      { key: "down", label: "5. Cúi", icon: "⬇️", hint: "Cúi nhẹ đầu XUỐNG dưới" }
+      { key: "up", label: "4. Ngẩng", icon: "⬆️", hint: "Ngẩng nhẹ đầu LÊN trên" }
     ];
     const OVAL_CIRC = 565;
-    let capturedPoses = [null, null, null, null, null];
-    let poseReports = [null, null, null, null, null];
+    let capturedPoses = [null, null, null, null];
+    let poseReports = [null, null, null, null];
     let activePoseIdx = 0;
     let ekycRunning = false;
     let holdHits = 0;
@@ -663,7 +662,7 @@
 
       const validCount = poseReports.filter(r => r && r.face_count >= 1).length;
       const saveBtn = document.getElementById("btnSaveStudent");
-      saveBtn.textContent = `Lưu SV (${validCount}/5)`;
+      saveBtn.textContent = `Lưu SV (${validCount}/4)`;
       saveBtn.disabled = validCount < 3;
     }
 
@@ -692,13 +691,13 @@
         ekycRunning = false;
         document.getElementById("btnEkyc").textContent = "Bắt đầu quét eKYC";
         document.getElementById("btnEkyc").classList.remove("btn-danger");
-        document.getElementById("poseGuide").textContent = "Hoàn tất 5 góc! Kiểm tra ảnh bên dưới và bấm Lưu SV.";
+        document.getElementById("poseGuide").textContent = "Hoàn tất 4 góc! Kiểm tra ảnh bên dưới và bấm Lưu SV.";
         setOvalProgress(1);
         return;
       }
 
       const pose = POSES[activePoseIdx];
-      document.getElementById("poseGuide").textContent = `Bước ${activePoseIdx + 1}/5: ${pose.hint}`;
+      document.getElementById("poseGuide").textContent = `Bước ${activePoseIdx + 1}/4: ${pose.hint}`;
       const img = grabFrame(videoReg);
 
       try {
@@ -798,8 +797,8 @@
           statusEl.textContent = `Đăng ký thành công ${code} - ${name} (Lớp ${class_name}, ${data.saved} mẫu hợp lệ).`;
           document.getElementById("regCode").value = "";
           document.getElementById("regName").value = "";
-          capturedPoses = [null, null, null, null, null];
-          poseReports = [null, null, null, null, null];
+          capturedPoses = [null, null, null, null];
+          poseReports = [null, null, null, null];
           activePoseIdx = 0;
           setOvalProgress(0);
           renderPoseGrid();

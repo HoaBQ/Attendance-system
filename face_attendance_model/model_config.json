@@ -1,0 +1,34 @@
+{
+  "dataset": "jessicali9530/lfw-dataset",
+  "min_images_per_person": 20,
+  "num_classes": 62,
+  "detection_model": "hog",
+  "encoding_dim": 128,
+  "detection_rate_percent": 99.77,
+  "best_euclidean_threshold": 0.46,
+  "verification_f1_val": 0.9923,
+  "test_metrics": [
+    {
+      "Model": "Centroid (face_distance)",
+      "Test Accuracy (%)": 100.0,
+      "Macro F1 (%)": 100.0,
+      "Weighted F1 (%)": 100.0
+    },
+    {
+      "Model": "KNN {'n_neighbors': 5, 'weights': 'uniform'}",
+      "Test Accuracy (%)": 100.0,
+      "Macro F1 (%)": 100.0,
+      "Weighted F1 (%)": 100.0
+    },
+    {
+      "Model": "SVM {'clf__C': 1, 'clf__gamma': 0.005}",
+      "Test Accuracy (%)": 100.0,
+      "Macro F1 (%)": 100.0,
+      "Weighted F1 (%)": 100.0
+    }
+  ],
+  "best_svm_params": {
+    "clf__C": 1,
+    "clf__gamma": 0.005
+  }
+}
