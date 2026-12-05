@@ -1,34 +1,56 @@
 {
-  "dataset": "jessicali9530/lfw-dataset",
-  "min_images_per_person": 20,
-  "num_classes": 62,
-  "detection_model": "hog",
-  "encoding_dim": 128,
-  "detection_rate_percent": 99.77,
-  "best_euclidean_threshold": 0.46,
-  "verification_f1_val": 0.9923,
-  "test_metrics": [
-    {
-      "Model": "Centroid (face_distance)",
-      "Test Accuracy (%)": 100.0,
-      "Macro F1 (%)": 100.0,
-      "Weighted F1 (%)": 100.0
-    },
-    {
-      "Model": "KNN {'n_neighbors': 5, 'weights': 'uniform'}",
-      "Test Accuracy (%)": 100.0,
-      "Macro F1 (%)": 100.0,
-      "Weighted F1 (%)": 100.0
-    },
-    {
-      "Model": "SVM {'clf__C': 1, 'clf__gamma': 0.005}",
-      "Test Accuracy (%)": 100.0,
-      "Macro F1 (%)": 100.0,
-      "Weighted F1 (%)": 100.0
-    }
-  ],
-  "best_svm_params": {
-    "clf__C": 1,
-    "clf__gamma": 0.005
+  "version": "v2_balanced_2modules",
+  "best_euclidean_threshold": 0.385,
+  "strict_euclidean_threshold": 0.335,
+  "face_recognition": {
+    "datasets": [
+      {
+        "name": "vn-celeb/VN-celeb",
+        "people": 80,
+        "encoded_images": 1530,
+        "detection_rate_percent": 76.5
+      },
+      {
+        "name": "lfw-deepfunneled/lfw-deepfunneled",
+        "people": 80,
+        "encoded_images": 1805,
+        "detection_rate_percent": 99.72
+      }
+    ],
+    "best_euclidean_threshold": 0.385,
+    "strict_euclidean_threshold": 0.335,
+    "num_classes": 160,
+    "verification_f1_val": 0.8975,
+    "test_metrics": [
+      {
+        "Model": "Centroid",
+        "Test Accuracy (%)": 97.8,
+        "Macro F1 (%)": 97.5
+      },
+      {
+        "Model": "KNN",
+        "Test Accuracy (%)": 97.21,
+        "Macro F1 (%)": 96.23
+      },
+      {
+        "Model": "SVM",
+        "Test Accuracy (%)": 97.6,
+        "Macro F1 (%)": 97.4
+      }
+    ]
+  },
+  "anti_spoof_model": {
+    "file": "anti_spoof_cnn.onnx",
+    "input_size": 128,
+    "channels": 3,
+    "classes": [
+      "spoof",
+      "real"
+    ],
+    "balanced_per_class": 1942,
+    "real_threshold": 0.6,
+    "test_accuracy": 0.9828,
+    "roc_auc": 0.9993,
+    "acer": 0.0171
   }
 }

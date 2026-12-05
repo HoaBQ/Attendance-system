@@ -1,0 +1,4 @@
+Model,Test Accuracy (%),Macro F1 (%)
+Centroid,97.8,97.5
+KNN,97.21,96.23
+SVM,97.6,97.4

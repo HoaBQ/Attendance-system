@@ -207,10 +207,13 @@
             </select>
             <input id="sessionInput" type="text" value="Buổi 1" placeholder="Tên buổi học / Môn học" onchange="loadTodayLogs()" />
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-              <input id="claheToggle" type="checkbox" checked /> Cân bằng sáng (CLAHE)
+              <input id="claheToggle" type="checkbox" checked onchange="updateAutoBrightness(videoAttend)" /> Cân bằng sáng tự động (Tối/Chói + CLAHE)
             </label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-              <input id="livenessToggle" type="checkbox" checked /> Chống giả mạo (Chớp mắt - EAR)
+              <input id="flashToggle" type="checkbox" checked /> Xác thực phản xạ sáng (Flash)
+            </label>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
+              <input id="antiSpoofToggle" type="checkbox" /> Chống ảnh giả (AI - tùy chọn)
             </label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
               <input id="mirrorAttend" type="checkbox" checked onchange="setMirror(this.checked)" /> Lật gương (Mirror)
@@ -405,6 +408,11 @@
     </section>
   </div>
 
+  <div id="flashOverlay" style="display:none;position:fixed;inset:0;z-index:9999;align-items:center;justify-content:center;transition:background-color 0.06s linear;">
+    <div id="flashText" style="background:rgba(15,23,42,0.72);color:#fff;padding:16px 28px;border-radius:14px;font-size:18px;font-weight:700;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,0.35);">
+      Đang xác thực phản xạ ánh sáng... Giữ yên mặt
+    </div>
+  </div>
   <div id="toast" class="toast"></div>
 
   <script>
@@ -419,6 +427,8 @@
 
     let stream = null;
     let attending = false;
+    let flashBusy = false;
+    let flashCooldownUntil = 0;
     let mirrorCam = true;
 
     function setMirror(enabled) {
@@ -538,46 +548,112 @@
       if (name === "pipeline") loadClasses();
     }
 
+    let hwExposureTrack = null;
+    let hwExposureCaps = null;
+
     async function initCamera() {
       try {
         stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
         videoAttend.srcObject = stream;
         videoReg.srcObject = stream;
+        const tracks = stream.getVideoTracks();
+        if (tracks.length && typeof tracks[0].getCapabilities === "function") {
+          hwExposureTrack = tracks[0];
+          hwExposureCaps = tracks[0].getCapabilities() || {};
+        }
         document.getElementById("camStatus").textContent = "Camera: Sẵn sàng";
+        // Chạy đo sáng tự động liên tục trên vùng khuôn mặt (tạm dừng khi đang nháy Flash để không chống lại Flash)
+        setInterval(() => {
+          if (flashBusy) return;
+          const activeVid = document.getElementById("tab-register").classList.contains("active")
+            ? videoReg
+            : videoAttend;
+          updateAutoBrightness(activeVid);
+        }, 450);
       } catch (err) {
         document.getElementById("camStatus").textContent = "Camera: Lỗi quyền truy cập (" + err.message + ")";
       }
     }
 
+    function applyHardwareExposure(faceLuma, enabled) {
+      if (!hwExposureTrack || !hwExposureCaps) return;
+      const adv = {};
+      if (hwExposureCaps.exposureCompensation) {
+        const { min, max } = hwExposureCaps.exposureCompensation;
+        const mid = (min + max) / 2;
+        if (!enabled) {
+          adv.exposureCompensation = mid;
+        } else if (faceLuma < 105) {
+          const ratio = Math.min(1, (115 - faceLuma) / 85);
+          adv.exposureCompensation = mid + ratio * (max - mid);
+        } else if (faceLuma > 180) {
+          const ratio = Math.min(1, (faceLuma - 170) / 75);
+          adv.exposureCompensation = mid - ratio * (mid - min);
+        }
+      } else if (hwExposureCaps.brightness) {
+        const { min, max } = hwExposureCaps.brightness;
+        const mid = (min + max) / 2;
+        if (!enabled) {
+          adv.brightness = mid;
+        } else if (faceLuma < 105) {
+          const ratio = Math.min(1, (115 - faceLuma) / 85);
+          adv.brightness = mid + ratio * (max - mid) * 0.75;
+        } else if (faceLuma > 180) {
+          const ratio = Math.min(1, (faceLuma - 170) / 75);
+          adv.brightness = mid - ratio * (mid - min) * 0.65;
+        }
+      }
+      if (Object.keys(adv).length > 0) {
+        hwExposureTrack.applyConstraints({ advanced: [adv] }).catch(() => {});
+      }
+    }
+
     function updateAutoBrightness(videoEl) {
+      const enabled = document.getElementById("claheToggle").checked;
+      if (!enabled) {
+        camBrightnessGain = 1.0;
+        videoAttend.style.filter = "none";
+        videoReg.style.filter = "none";
+        applyHardwareExposure(130, false);
+        return 1.0;
+      }
       if (!videoEl || !videoEl.videoWidth) return camBrightnessGain;
       const lctx = lumaCanvas.getContext("2d", { willReadFrequently: true });
       lctx.drawImage(videoEl, 0, 0, 32, 24);
-      const data = lctx.getImageData(0, 0, 32, 24).data;
+      const data = lctx.getImageData(8, 4, 16, 16).data; // Đo vùng trung tâm Oval (khuôn mặt)
       let sum = 0;
       for (let i = 0; i < data.length; i += 4) {
         sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
       }
-      const avgLuma = sum / (32 * 24);
-      const targetGain = avgLuma < 110
-        ? Math.min(1.65, Math.max(1.0, 118 / Math.max(25, avgLuma)))
-        : 1.0;
+      const faceLuma = sum / (16 * 16);
+      applyHardwareExposure(faceLuma, true);
+
+      let targetGain = 1.0;
+      if (faceLuma < 108) {
+        targetGain = Math.min(1.75, Math.max(1.0, 128 / Math.max(24, faceLuma)));
+      } else if (faceLuma > 182) {
+        targetGain = Math.max(0.68, Math.min(1.0, 160 / faceLuma));
+      }
       camBrightnessGain = camBrightnessGain * 0.65 + targetGain * 0.35;
-      const filterCss = camBrightnessGain > 1.03 ? `brightness(${camBrightnessGain.toFixed(2)})` : "none";
+      const filterCss = Math.abs(camBrightnessGain - 1.0) > 0.03
+        ? `brightness(${camBrightnessGain.toFixed(2)}) contrast(1.04)`
+        : "none";
       videoAttend.style.filter = filterCss;
       videoReg.style.filter = filterCss;
       return camBrightnessGain;
     }
 
-    function grabFrame(videoEl) {
+    function grabFrame(videoEl, skipAutoBright = false) {
       const w = videoEl.videoWidth || 640;
       const h = videoEl.videoHeight || 480;
-      const gain = updateAutoBrightness(videoEl);
+      if (!skipAutoBright && !flashBusy) {
+        updateAutoBrightness(videoEl);
+      }
       captureCanvas.width = w;
       captureCanvas.height = h;
       const ctx = captureCanvas.getContext("2d");
       ctx.save();
-      ctx.filter = gain > 1.03 ? `brightness(${gain.toFixed(2)})` : "none";
+      // Không áp CSS brightness filter vào ảnh gửi lên server để giữ nguyên pixel gốc cho Anti-Spoof AI
       if (mirrorCam) {
         ctx.translate(w, 0);
         ctx.scale(-1, 1);
@@ -613,19 +689,14 @@
           } else if (r.marked) {
             color = "#22c55e"; // Xanh lá: Đã điểm danh thành công
             label = `${r.code} - ${r.name} | ĐÃ ĐIỂM DANH ✓`;
+          } else if (r.is_spoof) {
+            color = "#dc2626"; // Đỏ đậm: Ảnh/màn hình giả
+            const realPct = r.real_prob !== null && r.real_prob !== undefined ? ` (Real=${Math.round(r.real_prob * 100)}%)` : "";
+            label = `${r.code} - ${r.name} | ẢNH GIẢ / MÀN HÌNH${realPct}`;
           } else {
-            color = "#f59e0b"; // Cam: Nhận ra mặt, đang chờ chớp mắt
-            const earTxt = r.ear !== null && r.ear !== undefined ? ` EAR=${r.ear}` : "";
-            const livenessOn = document.getElementById("livenessToggle").checked;
-            if (!livenessOn) {
-              label = `${r.code} - ${r.name} | Đang xác nhận...`;
-            } else if (r.liveness_phase === "HOLD_STILL") {
-              label = `${r.code} - ${r.name} | Giữ yên đầu khi chớp mắt`;
-            } else if (r.liveness_phase === "WAIT_REOPEN") {
-              label = `${r.code} - ${r.name} | Mở mắt lại! (${earTxt.trim()})`;
-            } else {
-              label = `${r.code} - ${r.name} | Giữ yên & chớp 2 mắt (${earTxt.trim()})`;
-            }
+            color = "#f59e0b"; // Cam: Đang xác nhận nhiều frame
+            const realPct = r.real_prob !== null && r.real_prob !== undefined ? ` | Real=${Math.round(r.real_prob * 100)}%` : "";
+            label = `${r.code} - ${r.name} | Đang xác nhận...${realPct}`;
           }
         }
 
@@ -660,18 +731,110 @@
       }
     }
 
+    const FLASH_COLORS = [
+      { key: "red", css: "#ff0000", label: "ĐỎ" },
+      { key: "green", css: "#00ff00", label: "XANH LÁ" },
+      { key: "blue", css: "#0044ff", label: "XANH DƯƠNG" }
+    ];
+
+    function sleepMs(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function runFlashLiveness(candidate) {
+      if (flashBusy || !attending) return;
+      flashBusy = true;
+      const overlay = document.getElementById("flashOverlay");
+      const textEl = document.getElementById("flashText");
+      const ring = document.getElementById("attendOvalRing");
+      const statusEl = document.getElementById("attendStatus");
+
+      // Chọn ngẫu nhiên 2 màu tương phản khác nhau mỗi lượt xác thực
+      const shuffled = [...FLASH_COLORS].sort(() => Math.random() - 0.5);
+      const c1 = shuffled[0];
+      const c2 = shuffled[1];
+
+      try {
+        overlay.style.display = "flex";
+        overlay.style.backgroundColor = "#334155";
+        textEl.textContent = `${candidate.code} - ${candidate.name}: Giữ yên mặt (Chuẩn bị)...`;
+        await sleepMs(260);
+        const base_image = grabFrame(videoAttend, true);
+
+        overlay.style.backgroundColor = c1.css;
+        textEl.textContent = `Đang đo phản xạ màu ${c1.label} (1/2)...`;
+        await sleepMs(340);
+        const flash1_image = grabFrame(videoAttend, true);
+
+        overlay.style.backgroundColor = c2.css;
+        textEl.textContent = `Đang đo phản xạ màu ${c2.label} (2/2)...`;
+        await sleepMs(340);
+        const flash2_image = grabFrame(videoAttend, true);
+
+        overlay.style.display = "none";
+        statusEl.textContent = "Đang phân tích phản xạ ánh sáng RGB trên da mặt...";
+
+        const class_name = document.getElementById("attendClass").value.trim();
+        const session = document.getElementById("sessionInput").value.trim() || "Buổi 1";
+        const enhance = document.getElementById("claheToggle").checked;
+        const anti_spoof = document.getElementById("antiSpoofToggle").checked;
+
+        const res = await fetch("/api/verify-flash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base_image,
+            flash1_image,
+            flash2_image,
+            colors: [c1.key, c2.key],
+            class_name,
+            session,
+            enhance,
+            anti_spoof
+          })
+        });
+        const rep = await res.json();
+        if (res.ok && rep.ok) {
+          ring.setAttribute("stroke", "#22c55e");
+          statusEl.textContent = `${rep.code} - ${rep.name}: Điểm danh thành công! (Phản xạ sáng: Δ1=${rep.score1}, Δ2=${rep.score2}, Cross=${rep.cross_diff})`;
+          if (rep.new) {
+            showToast(`Điểm danh thành công: ${rep.code} - ${rep.name}`);
+            loadTodayLogs();
+          }
+          flashCooldownUntil = Date.now() + 1200;
+        } else {
+          ring.setAttribute("stroke", "#dc2626");
+          statusEl.textContent = rep.reason || rep.error || "Xác thực phản xạ ánh sáng thất bại (nghi ảnh/màn hình giả).";
+          // Nghỉ 2.5s trước khi thử lại để tránh nháy liên tục khi có ảnh giả trước cam
+          flashCooldownUntil = Date.now() + 2500;
+        }
+      } catch (e) {
+        overlay.style.display = "none";
+        statusEl.textContent = "Lỗi xác thực flash: " + e.message;
+        flashCooldownUntil = Date.now() + 2000;
+      } finally {
+        overlay.style.display = "none";
+        flashBusy = false;
+      }
+    }
+
     async function recognizeLoop() {
       if (!attending) return;
+      if (flashBusy) {
+        setTimeout(recognizeLoop, 150);
+        return;
+      }
       const class_name = document.getElementById("attendClass").value.trim();
       const session = document.getElementById("sessionInput").value.trim() || "Buổi 1";
       const enhance = document.getElementById("claheToggle").checked;
-      const liveness = document.getElementById("livenessToggle").checked;
+      const anti_spoof = document.getElementById("antiSpoofToggle").checked;
+      const flash_liveness = document.getElementById("flashToggle").checked;
       try {
         const image = grabFrame(videoAttend);
         const res = await fetch("/api/recognize", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image, class_name, session, enhance, liveness })
+          body: JSON.stringify({ image, class_name, session, enhance, anti_spoof, flash_liveness })
         });
         const data = await res.json();
         if (res.ok && attending) {
@@ -700,25 +863,27 @@
             } else if (r.marked) {
               ring.setAttribute("stroke", "#22c55e");
               document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Đã điểm danh thành công.`;
+            } else if (r.is_spoof) {
+              ring.setAttribute("stroke", "#dc2626");
+              const realPct = r.real_prob !== null && r.real_prob !== undefined ? Math.round(r.real_prob * 100) : 0;
+              document.getElementById("attendStatus").textContent =
+                `${r.code} - ${r.name}: Phát hiện ảnh tĩnh hoặc màn hình điện thoại (Real=${realPct}%) — từ chối điểm danh.`;
+            } else if (r.needs_flash) {
+              ring.setAttribute("stroke", "#f59e0b");
+              if (Date.now() >= flashCooldownUntil) {
+                await runFlashLiveness(r);
+              }
             } else {
               ring.setAttribute("stroke", "#f59e0b");
-              if (r.liveness_phase === "HOLD_STILL") {
-                document.getElementById("attendStatus").textContent =
-                  `${r.code} - ${r.name}: Phát hiện rung/lắc — vui lòng giữ yên đầu rồi mới chớp mắt.`;
-              } else if (r.liveness_phase === "WAIT_REOPEN") {
-                document.getElementById("attendStatus").textContent =
-                  `${r.code} - ${r.name}: Đã nhận nhắm mắt, giữ yên đầu và mở mắt ra (EAR=${r.ear}).`;
-              } else {
-                document.getElementById("attendStatus").textContent =
-                  `${r.code} - ${r.name}: Giữ yên đầu và chớp cả 2 mắt ~0.3 giây (EAR=${r.ear}).`;
-              }
+              document.getElementById("attendStatus").textContent =
+                `${r.code} - ${r.name}: Đang xác nhận khuôn mặt (${r.streak}/${data.confirm_frames})...`;
             }
           }
         }
       } catch (e) {
         document.getElementById("attendStatus").textContent = "Lỗi kết nối server: " + e.message;
       }
-      if (attending) setTimeout(recognizeLoop, 100);
+      if (attending) setTimeout(recognizeLoop, 120);
     }
 
     const POSES = [

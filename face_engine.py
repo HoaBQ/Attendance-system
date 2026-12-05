@@ -30,14 +30,20 @@ class FaceEngine:
         self.confirm_frames = confirm_frames
 
         self._lock = threading.Lock()
+        self._dnn_lock = threading.Lock()
         self._known_enc: List[np.ndarray] = []
         self._known_info: List[Tuple[str, str, str]] = []
         self._streaks: Dict[Tuple[str, str, str], int] = {}
-        self._liveness_state: Dict[Tuple[str, str, str], dict] = {}
+
+        # Mô hình Anti-Spoofing ONNX (OpenCV DNN) được train từ Kaggle v2
+        self._spoof_net = None
+        self._spoof_input_size = 128
+        self._spoof_threshold = 0.45
+
         self.load_kaggle_config(model_config_path)
 
     def load_kaggle_config(self, config_path: Optional[str] = None) -> bool:
-        """Tự động nạp ngưỡng tối ưu (best_euclidean_threshold) từ model_config.json đã train trên Kaggle."""
+        """Tự động nạp ngưỡng tối ưu và model Anti-Spoof ONNX từ model_config.json."""
         candidates = (
             [config_path]
             if config_path
@@ -51,15 +57,81 @@ class FaceEngine:
                 try:
                     with open(path, "r", encoding="utf-8") as f:
                         cfg = json.load(f)
+                    base_dir = os.path.dirname(path) or "."
+                    loaded_any = False
+
                     thr = cfg.get("best_euclidean_threshold")
                     if isinstance(thr, (int, float)) and 0.25 <= float(thr) <= 0.65:
-                        # Giữ trần <= 0.40 cho webcam thực tế để tránh nhận nhầm giữa 2 sinh viên khác nhau
-                        self.tolerance = round(min(0.40, float(thr)), 4)
+                        # Giữ khoảng [0.40, 0.42] tối ưu thực tế cho webcam laptop (tránh rớt nhận dạng khi đổi góc nhẹ)
+                        self.tolerance = round(min(0.42, max(0.40, float(thr) + 0.03)), 4)
                         self.model_source = path
+                        loaded_any = True
+
+                    spoof_cfg = cfg.get("anti_spoof_model")
+                    if isinstance(spoof_cfg, dict) and spoof_cfg.get("file"):
+                        spoof_path = os.path.join(base_dir, spoof_cfg["file"])
+                        if os.path.isfile(spoof_path):
+                            self._spoof_net = cv2.dnn.readNetFromONNX(spoof_path)
+                            self._spoof_input_size = int(spoof_cfg.get("input_size", 128))
+                            # Ngưỡng kiểm tra ở Pha 1 (mặt nhìn thẳng) trước khi vào thử thách quay đầu 3D
+                            cfg_thr = float(spoof_cfg.get("real_threshold", 0.45))
+                            self._spoof_threshold = round(min(0.45, max(0.30, cfg_thr)), 3)
+                            loaded_any = True
+
+                    if loaded_any:
                         return True
                 except Exception:
                     continue
         return False
+
+    @staticmethod
+    def _softmax_class1(logits: np.ndarray) -> float:
+        """Tính xác suất lớp dương (index=1) bằng softmax ổn định số học."""
+        arr = np.asarray(logits, dtype=np.float64).reshape(-1)
+        if arr.size < 2:
+            return 0.5
+        shifted = arr - np.max(arr)
+        exps = np.exp(shifted)
+        return float(exps[1] / np.sum(exps))
+
+    def _run_spoof_net(self, rgb_patch: np.ndarray) -> float:
+        """Chạy 1 lượt inference anti_spoof_cnn.onnx trên ảnh RGB chưa qua blur/CLAHE."""
+        resized = cv2.resize(
+            rgb_patch,
+            (self._spoof_input_size, self._spoof_input_size),
+            interpolation=cv2.INTER_AREA,
+        )
+        blob = (
+            np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))[np.newaxis, ...]
+        )
+        with self._dnn_lock:
+            self._spoof_net.setInput(blob)
+            logits = self._spoof_net.forward()
+        return self._softmax_class1(logits)
+
+    def _predict_real_prob(
+        self, rgb_img: np.ndarray, face_box: Tuple[int, int, int, int]
+    ) -> Optional[float]:
+        """Dự đoán xác suất khuôn mặt người thật (Real) bằng anti_spoof_cnn.onnx trên ảnh gốc (crop vuông vùng mặt + toàn khung)."""
+        if self._spoof_net is None or rgb_img is None or rgb_img.size == 0:
+            return None
+
+        h, w = rgb_img.shape[:2]
+        top, right, bottom, left = face_box
+        cx = (left + right) / 2.0
+        cy = (top + bottom) / 2.0
+        side = int(round(max(right - left, bottom - top) * 1.7))
+        half = max(16, side // 2)
+        x1 = max(0, int(round(cx)) - half)
+        y1 = max(0, int(round(cy)) - half)
+        x2 = min(w, int(round(cx)) + half)
+        y2 = min(h, int(round(cy)) + half)
+
+        probs = [self._run_spoof_net(rgb_img)]
+        if x2 - x1 >= 24 and y2 - y1 >= 24:
+            probs.append(self._run_spoof_net(rgb_img[y1:y2, x1:x2]))
+        # Lấy trung bình (toàn khung + vùng mặt) để viền điện thoại/màn hình ở khung rộng vẫn kéo điểm spoof xuống
+        return round(sum(probs) / len(probs), 3)
 
     def reload(self) -> int:
         """Nạp lại toàn bộ vector khuôn mặt từ SQLite vào bộ nhớ."""
@@ -101,24 +173,38 @@ class FaceEngine:
         if enhance_light:
             lab = cv2.cvtColor(processed, cv2.COLOR_BGR2LAB)
             l_ch, a_ch, b_ch = cv2.split(lab)
-            mean_l = float(np.mean(l_ch))
-            # Nếu khung hình tối, tự động nâng sáng bằng hiệu chỉnh Gamma mượt trên kênh L trước khi CLAHE
-            if mean_l < 115.0:
-                gamma = max(0.45, mean_l / 120.0)
+            # Đo độ sáng ưu tiên vùng trung tâm (vị trí khuôn mặt) để chống sai lệch do nền quá tối/quá sáng
+            lh, lw = l_ch.shape[:2]
+            center_l = l_ch[lh // 4 : (3 * lh) // 4, lw // 4 : (3 * lw) // 4]
+            mean_l = float(np.mean(center_l)) if center_l.size else float(np.mean(l_ch))
+
+            # Hiệu chỉnh Adaptive Gamma 2 chiều: kéo sáng ảnh quá tối (<115) & nén chói ảnh quá sáng (>165)
+            gamma = 1.0
+            if mean_l < 115.0 or mean_l > 165.0:
+                safe_l = max(12.0, min(245.0, mean_l))
+                target_l = 135.0
+                gamma = float(np.log(target_l / 255.0) / np.log(safe_l / 255.0))
+                gamma = max(0.42, min(2.20, gamma))
+
+            if abs(gamma - 1.0) > 0.05:
                 lut = np.array(
                     [np.clip(((i / 255.0) ** gamma) * 255.0, 0, 255) for i in range(256)],
                     dtype=np.uint8,
                 )
                 l_ch = cv2.LUT(l_ch, lut)
-            clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+
+            # Cân bằng tương phản cục bộ bằng CLAHE (hữu ích khi ngược sáng / bóng đổ nửa mặt)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
             l_eq = clahe.apply(l_ch)
             merged = cv2.merge((l_eq, a_ch, b_ch))
             processed = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
 
         return original_resized, processed
 
-    def decode_base64_image(self, data_url: str, enhance_light: bool = True) -> np.ndarray:
-        """Giải mã ảnh base64 từ trình duyệt, tiền xử lý bằng OpenCV và trả về RGB."""
+    def decode_base64_pair(
+        self, data_url: str, enhance_light: bool = True
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Giải mã ảnh base64 thành cặp (raw_rgb chưa blur/CLAHE, processed_rgb đã tiền xử lý)."""
         encoded = data_url.split(",")[-1]
         raw_bytes = base64.b64decode(encoded)
         np_arr = np.frombuffer(raw_bytes, dtype=np.uint8)
@@ -126,10 +212,18 @@ class FaceEngine:
         if bgr is None:
             raise ValueError("Không thể giải mã dữ liệu ảnh")
 
-        _, processed_bgr = self.preprocess_bgr(
+        orig_bgr, processed_bgr = self.preprocess_bgr(
             bgr, max_width=self.max_width, denoise=True, enhance_light=enhance_light
         )
-        return cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB)
+        return (
+            cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2RGB),
+            cv2.cvtColor(processed_bgr, cv2.COLOR_BGR2RGB),
+        )
+
+    def decode_base64_image(self, data_url: str, enhance_light: bool = True) -> np.ndarray:
+        """Giải mã ảnh base64 từ trình duyệt, tiền xử lý bằng OpenCV và trả về RGB."""
+        _, processed_rgb = self.decode_base64_pair(data_url, enhance_light=enhance_light)
+        return processed_rgb
 
     def extract_single_encoding(self, rgb_img: np.ndarray) -> Optional[List[float]]:
         """Trích xuất vector 128 chiều của khuôn mặt lớn nhất (gần camera nhất)."""
@@ -210,16 +304,11 @@ class FaceEngine:
         best_dist = float(distances[best_idx])
         if best_dist <= self.tolerance:
             code, name, class_name = known_info[best_idx]
-            # Kiểm tra thêm trung bình 2 mẫu gần nhất của cùng sinh viên để tránh khớp nhầm bởi 1 góc ngoại lai
-            person_dists = sorted(
-                float(d) for d, (c, _, _) in zip(distances, known_info) if c == code
-            )
-            top2_avg = (
-                sum(person_dists[:2]) / 2.0
-                if len(person_dists) >= 2
-                else person_dists[0]
-            )
-            if top2_avg <= self.tolerance + 0.03:
+            # Kiểm tra khoảng cách an toàn (margin) so với sinh viên KHÁC gần nhất để tránh khớp nhầm
+            other_dists = [
+                float(d) for d, (c, _, _) in zip(distances, known_info) if c != code
+            ]
+            if not other_dists or (min(other_dists) - best_dist) >= 0.035:
                 return code, name, class_name, round(best_dist, 3)
         return None, "Unknown", "", round(best_dist, 3)
 
@@ -272,71 +361,24 @@ class FaceEngine:
                         }
         return best_match
 
-    @staticmethod
-    def _eye_aspect_ratio(pts: List[Tuple[int, int]]) -> float:
-        """Tính chỉ số mở mắt EAR (Eye Aspect Ratio) từ 6 điểm landmarks của 1 mắt."""
-        if len(pts) != 6:
-            return 0.3
-        p = [np.array(pt, dtype=np.float64) for pt in pts]
-        v1 = np.linalg.norm(p[1] - p[5])
-        v2 = np.linalg.norm(p[2] - p[4])
-        h = np.linalg.norm(p[0] - p[3])
-        return float((v1 + v2) / (2.0 * h)) if h > 1e-6 else 0.3
-
-    @classmethod
-    def _compute_eye_ears(
-        cls, landmarks: dict
-    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
-        """Tính EAR riêng từng mắt (trái, phải) và trung bình hai mắt."""
-        left = landmarks.get("left_eye")
-        right = landmarks.get("right_eye")
-        if not left or not right:
-            return None, None, None
-        l_ear = round(cls._eye_aspect_ratio(left), 3)
-        r_ear = round(cls._eye_aspect_ratio(right), 3)
-        return l_ear, r_ear, round((l_ear + r_ear) / 2.0, 3)
-
-    @staticmethod
-    def _compute_head_pose(landmarks: dict) -> Tuple[Optional[float], Optional[float]]:
-        """Tính tỷ lệ yaw và pitch của đầu để kiểm tra độ ổn định (chống lắc ảnh tĩnh)."""
-        chin = landmarks.get("chin")
-        nose_tip = landmarks.get("nose_tip")
-        left_eye = landmarks.get("left_eye")
-        right_eye = landmarks.get("right_eye")
-        if not (chin and len(chin) >= 17 and nose_tip and left_eye and right_eye):
-            return None, None
-        nose_x = float(np.mean([p[0] for p in nose_tip]))
-        nose_y = float(np.mean([p[1] for p in nose_tip]))
-        d_left = max(1.0, nose_x - chin[0][0])
-        d_right = max(1.0, chin[16][0] - nose_x)
-        yaw_ratio = d_left / d_right
-        eye_y = float(np.mean([p[1] for p in (left_eye + right_eye)]))
-        chin_y = float(chin[8][1])
-        pitch_ratio = (nose_y - eye_y) / max(1.0, chin_y - eye_y)
-        return yaw_ratio, pitch_ratio
-
     def recognize_frame(
         self,
         rgb_img: np.ndarray,
         session: str,
         class_name: str = "",
-        require_liveness: bool = True,
+        raw_rgb: Optional[np.ndarray] = None,
+        require_anti_spoof: bool = True,
     ) -> Tuple[List[dict], int, int]:
         """
         Phát hiện và nhận dạng 1 khuôn mặt chính (lớn nhất) trong khung hình.
-        Nếu class_name được chọn và sinh viên thuộc lớp khác, gắn cờ wrong_class=True và không xác nhận điểm danh.
-        Nếu require_liveness=True, yêu cầu phát hiện chớp mắt (EAR) để xác nhận người thật.
+        - Nếu class_name được chọn và sinh viên thuộc lớp khác -> wrong_class=True.
+        - Nếu require_anti_spoof=True -> kiểm tra Anti-Spoof AI trên ảnh gốc trước khi xác nhận.
         """
         locs = face_recognition.face_locations(rgb_img, model="hog")
         results: List[dict] = []
 
         if not locs:
-            # Mất mặt khỏi khung hình -> reset trạng thái liveness của (class_name, session) để chống gian lận
             with self._lock:
-                for k in [
-                    k for k in self._liveness_state if k[0] == class_name and k[1] == session
-                ]:
-                    del self._liveness_state[k]
                 for k in [
                     k for k in self._streaks if k[0] == class_name and k[1] == session
                 ]:
@@ -347,25 +389,21 @@ class FaceEngine:
         # Chỉ xử lý 1 khuôn mặt lớn nhất (gần camera nhất) để điểm danh 1 người
         best_box = max(locs, key=lambda b: (b[2] - b[0]) * (b[1] - b[3]))
         encs = face_recognition.face_encodings(rgb_img, known_face_locations=[best_box])
-        landmarks_list = face_recognition.face_landmarks(rgb_img, face_locations=[best_box])
 
         if encs:
             enc = encs[0]
             top, right, bottom, left = best_box
             code, name, student_class, distance = self._match_encoding(enc)
-            lm0 = landmarks_list[0] if landmarks_list else None
-            left_ear, right_ear, ear = (
-                self._compute_eye_ears(lm0) if lm0 else (None, None, None)
+            spoof_input = raw_rgb if raw_rgb is not None else rgb_img
+            real_prob = self._predict_real_prob(spoof_input, best_box)
+            is_spoof = bool(
+                require_anti_spoof
+                and real_prob is not None
+                and real_prob < self._spoof_threshold
             )
-            yaw, pitch = self._compute_head_pose(lm0) if lm0 else (None, None)
-            cx = (left + right) / 2.0
-            cy = (top + bottom) / 2.0
-            fw = max(1.0, float(right - left))
 
             confirmed = False
-            blinked = False
             streak = 0
-            liveness_phase = "WAIT_OPEN"
             wrong_class = bool(
                 code is not None and class_name and student_class != class_name
             )
@@ -373,121 +411,19 @@ class FaceEngine:
             if code is not None and not wrong_class:
                 key = (class_name, session, code)
                 with self._lock:
-                    # Nếu đổi sang người khác, xóa trạng thái cũ của người trước
-                    for k in [
-                        k
-                        for k in self._liveness_state
-                        if k[0] == class_name and k[1] == session and k != key
-                    ]:
-                        del self._liveness_state[k]
-
-                    streak = self._streaks.get(key, 0) + 1
-                    self._streaks[key] = streak
-
-                    if (
-                        require_liveness
-                        and ear is not None
-                        and left_ear is not None
-                        and right_ear is not None
-                    ):
-                        st = self._liveness_state.setdefault(
-                            key,
-                            {
-                                "phase": "WAIT_OPEN",
-                                "stable_frames": 0,
-                                "open_ear": ear,
-                                "open_left": left_ear,
-                                "open_right": right_ear,
-                                "min_ear": ear,
-                                "min_left": left_ear,
-                                "min_right": right_ear,
-                                "prev_geom": (cx, cy, fw, yaw, pitch),
-                            },
-                        )
-
-                        # Chống lắc ảnh tĩnh: nếu khung mặt dịch chuyển hoặc nghiêng/xoay mạnh -> reset trạng thái chớp mắt
-                        prev_cx, prev_cy, prev_fw, prev_yaw, prev_pitch = st["prev_geom"]
-                        moved = (
-                            abs(cx - prev_cx) / fw > 0.06
-                            or abs(cy - prev_cy) / fw > 0.06
-                            or abs(fw - prev_fw) / fw > 0.06
-                        )
-                        tilted = (
-                            yaw is not None
-                            and prev_yaw is not None
-                            and (
-                                abs(yaw - prev_yaw) > 0.12
-                                or abs(pitch - prev_pitch) > 0.07
-                            )
-                        )
-                        st["prev_geom"] = (cx, cy, fw, yaw, pitch)
-
-                        if st["phase"] != "DONE" and (moved or tilted):
-                            st["phase"] = "WAIT_OPEN"
-                            st["stable_frames"] = 0
-                            st["open_ear"] = ear
-                            st["open_left"] = left_ear
-                            st["open_right"] = right_ear
-                            liveness_phase = "HOLD_STILL"
-                            blinked = False
-                            confirmed = False
-                        else:
-                            phase = st["phase"]
-                            if phase == "WAIT_OPEN":
-                                # Pha 1: Cần 2 frame đầu đứng yên & mắt mở (>= 0.14) để lấy nền ổn định
-                                if ear >= 0.14:
-                                    st["stable_frames"] += 1
-                                    if st["stable_frames"] == 1:
-                                        st["open_ear"] = ear
-                                        st["open_left"] = left_ear
-                                        st["open_right"] = right_ear
-                                    else:
-                                        st["open_ear"] = 0.5 * st["open_ear"] + 0.5 * ear
-                                        st["open_left"] = 0.5 * st["open_left"] + 0.5 * left_ear
-                                        st["open_right"] = 0.5 * st["open_right"] + 0.5 * right_ear
-                                        st["min_ear"] = st["open_ear"]
-                                        st["min_left"] = st["open_left"]
-                                        st["min_right"] = st["open_right"]
-                                        st["phase"] = "WAIT_CLOSE"
-                                else:
-                                    st["stable_frames"] = 0
-                            elif phase == "WAIT_CLOSE":
-                                # Pha 2: Cả HAI mắt phải cùng khép đồng bộ khi đầu giữ yên
-                                both_ratio = (
-                                    left_ear <= st["open_left"] * 0.85
-                                    and right_ear <= st["open_right"] * 0.85
-                                    and ear <= st["open_ear"] * 0.84
-                                )
-                                both_drop = (
-                                    (st["open_left"] - left_ear) >= 0.025
-                                    and (st["open_right"] - right_ear) >= 0.025
-                                )
-                                if both_ratio or both_drop:
-                                    st["min_ear"] = ear
-                                    st["min_left"] = left_ear
-                                    st["min_right"] = right_ear
-                                    st["phase"] = "WAIT_REOPEN"
-                                elif ear >= 0.14:
-                                    st["open_ear"] = 0.75 * st["open_ear"] + 0.25 * ear
-                                    st["open_left"] = 0.75 * st["open_left"] + 0.25 * left_ear
-                                    st["open_right"] = 0.75 * st["open_right"] + 0.25 * right_ear
-                            elif phase == "WAIT_REOPEN":
-                                st["min_ear"] = min(st["min_ear"], ear)
-                                st["min_left"] = min(st["min_left"], left_ear)
-                                st["min_right"] = min(st["min_right"], right_ear)
-                                # Pha 3: Cả hai mắt cùng mở lại gần mức nền ban đầu -> xác nhận người thật
-                                both_reopened = (
-                                    left_ear >= st["min_left"] + 0.018
-                                    and right_ear >= st["min_right"] + 0.018
-                                    and ear >= st["open_ear"] * 0.88
-                                )
-                                if both_reopened:
-                                    st["phase"] = "DONE"
-
-                            liveness_phase = st["phase"]
-                            blinked = liveness_phase == "DONE"
-                            confirmed = blinked
+                    if is_spoof:
+                        self._streaks.pop(key, None)
+                        streak = 0
+                        confirmed = False
                     else:
+                        for k in [
+                            k
+                            for k in self._streaks
+                            if k[0] == class_name and k[1] == session and k != key
+                        ]:
+                            del self._streaks[k]
+                        streak = self._streaks.get(key, 0) + 1
+                        self._streaks[key] = streak
                         confirmed = streak >= self.confirm_frames
 
             results.append(
@@ -498,9 +434,8 @@ class FaceEngine:
                     "class_name": student_class,
                     "wrong_class": wrong_class,
                     "distance": distance,
-                    "ear": ear,
-                    "blinked": blinked,
-                    "liveness_phase": liveness_phase,
+                    "real_prob": real_prob,
+                    "is_spoof": is_spoof,
                     "streak": streak,
                     "confirmed": confirmed,
                 }
@@ -508,6 +443,219 @@ class FaceEngine:
 
         h, w = rgb_img.shape[:2]
         return results, w, h
+
+    @staticmethod
+    def _skin_mean_rgb(
+        raw_rgb: np.ndarray, face_box: Tuple[int, int, int, int]
+    ) -> np.ndarray:
+        """Tính trung bình kênh màu (R, G, B) trên vùng da mặt trung tâm (60% rộng x 65% cao)."""
+        h, w = raw_rgb.shape[:2]
+        top, right, bottom, left = face_box
+        bw = max(1, right - left)
+        bh = max(1, bottom - top)
+        x1 = max(0, int(round(left + bw * 0.20)))
+        x2 = min(w, int(round(right - bw * 0.20)))
+        y1 = max(0, int(round(top + bh * 0.15)))
+        y2 = min(h, int(round(bottom - bh * 0.20)))
+        patch = raw_rgb[y1:y2, x1:x2]
+        if patch.size == 0:
+            patch = raw_rgb[max(0, top) : min(h, bottom), max(0, left) : min(w, right)]
+        return patch.reshape(-1, 3).mean(axis=0).astype(np.float64)
+
+    @staticmethod
+    def _border_mean_rgb(
+        raw_rgb: np.ndarray, face_box: Tuple[int, int, int, int]
+    ) -> np.ndarray:
+        """Tính trung bình (R, G, B) vùng nền xung quanh ngoài khung mặt để khử trôi AWB của webcam."""
+        h, w = raw_rgb.shape[:2]
+        top, right, bottom, left = face_box
+        mask = np.ones((h, w), dtype=bool)
+        pad_x = max(10, int((right - left) * 0.25))
+        pad_y = max(10, int((bottom - top) * 0.25))
+        y1 = max(0, top - pad_y)
+        y2 = min(h, bottom + pad_y)
+        x1 = max(0, left - pad_x)
+        x2 = min(w, right + pad_x)
+        mask[y1:y2, x1:x2] = False
+        bg_pixels = raw_rgb[mask]
+        if bg_pixels.size == 0:
+            return np.zeros(3, dtype=np.float64)
+        return bg_pixels.reshape(-1, 3).mean(axis=0).astype(np.float64)
+
+    def verify_flash_liveness(
+        self,
+        base_data_url: str,
+        flash1_data_url: str,
+        flash2_data_url: str,
+        color1: str,
+        color2: str,
+        class_name: str = "",
+        enhance_light: bool = True,
+        require_anti_spoof: bool = True,
+    ) -> dict:
+        """
+        Xác thực người thật kết hợp 2 tầng:
+        1) Phản xạ ánh sáng màn hình có khử trôi AWB nền (Inverse-Square Law: mặt gần màn hình phản xạ mạnh hơn nền)
+           + kiểm tra tỉ số tương đối trên độ sáng nền của mặt (chặn màn hình điện thoại tự phát sáng & kính phản gương).
+        2) Kết hợp Anti-Spoof AI (anti_spoof_cnn.onnx) trên khung base gốc (nếu require_anti_spoof=True).
+        """
+        color_to_idx = {"red": 0, "green": 1, "blue": 2}
+        if color1 not in color_to_idx or color2 not in color_to_idx or color1 == color2:
+            raise ValueError("Cặp màu flash không hợp lệ (cần 2 màu khác nhau trong red/green/blue).")
+
+        c1 = color_to_idx[color1]
+        c2 = color_to_idx[color2]
+
+        raw_base, proc_base = self.decode_base64_pair(base_data_url, enhance_light=enhance_light)
+        raw_f1, proc_f1 = self.decode_base64_pair(flash1_data_url, enhance_light=enhance_light)
+        raw_f2, proc_f2 = self.decode_base64_pair(flash2_data_url, enhance_light=enhance_light)
+
+        def _largest_face(img_rgb: np.ndarray):
+            locs = face_recognition.face_locations(img_rgb, model="hog")
+            if not locs:
+                return None
+            return max(locs, key=lambda b: (b[2] - b[0]) * (b[1] - b[3]))
+
+        box0 = _largest_face(proc_base)
+        if not box0:
+            return {
+                "ok": False,
+                "reason": "Không thấy rõ khuôn mặt trong khung Oval ở bước chuẩn bị. Hãy nhìn thẳng vào giữa khung.",
+            }
+        # Khi đèn màu Đỏ/Xanh chiếu mạnh, HOG có thể bỏ sót 1 frame màu -> dùng lại box0 nếu đã bắt chuẩn mặt ở base
+        box1 = _largest_face(proc_f1) or box0
+        box2 = _largest_face(proc_f2) or box0
+
+        # Kiểm tra độ ổn định vị trí mặt giữa 3 frame (tránh giật/tráo khung hình)
+        fw0 = max(1.0, float(box0[1] - box0[3]))
+        cx0 = (box0[3] + box0[1]) / 2.0
+        cy0 = (box0[0] + box0[2]) / 2.0
+        for bx in (box1, box2):
+            cx = (bx[3] + bx[1]) / 2.0
+            cy = (bx[0] + bx[2]) / 2.0
+            if abs(cx - cx0) / fw0 > 0.25 or abs(cy - cy0) / fw0 > 0.25:
+                return {
+                    "ok": False,
+                    "reason": "Khuôn mặt dịch chuyển quá mạnh lúc nháy sáng. Hãy giữ yên đầu khoảng 1 giây.",
+                }
+
+        encs0 = face_recognition.face_encodings(proc_base, known_face_locations=[box0])
+        if not encs0:
+            return {"ok": False, "reason": "Không trích xuất được đặc trưng khuôn mặt."}
+
+        code, name, student_class, dist = self._match_encoding(encs0[0])
+        if code is None:
+            return {"ok": False, "reason": "Khuôn mặt chưa đăng ký (Unknown)."}
+        if class_name and student_class != class_name:
+            return {
+                "ok": False,
+                "wrong_class": True,
+                "code": code,
+                "name": name,
+                "class_name": student_class,
+                "reason": f"{code} - {name} thuộc lớp '{student_class or 'Chưa phân lớp'}', không thuộc lớp '{class_name}'.",
+            }
+
+        # Tầng 1: Kiểm tra Anti-Spoof AI trên ảnh base gốc (dùng ngưỡng mềm 0.35 khi đã có Flash đi kèm)
+        real_prob = self._predict_real_prob(raw_base, box0)
+        flash_ai_thr = min(0.35, self._spoof_threshold)
+        if (
+            require_anti_spoof
+            and real_prob is not None
+            and real_prob < flash_ai_thr
+        ):
+            return {
+                "ok": False,
+                "is_spoof": True,
+                "code": code,
+                "name": name,
+                "class_name": student_class,
+                "real_prob": real_prob,
+                "reason": f"Anti-Spoof AI phát hiện ảnh/màn hình giả (Real={round(real_prob * 100)}%) — từ chối điểm danh.",
+            }
+
+        # Tầng 2: Tính trung bình RGB vùng da mặt & vùng nền trên ảnh RAW (chưa CLAHE) tại 3 thời điểm
+        m0 = self._skin_mean_rgb(raw_base, box0)
+        m1 = self._skin_mean_rgb(raw_f1, box1)
+        m2 = self._skin_mean_rgb(raw_f2, box2)
+
+        bg0 = self._border_mean_rgb(raw_base, box0)
+        bg1 = self._border_mean_rgb(raw_f1, box1)
+        bg2 = self._border_mean_rgb(raw_f2, box2)
+
+        def _chroma(delta: np.ndarray, ch: int) -> float:
+            others = [j for j in range(3) if j != ch]
+            return float(delta[ch] - 0.5 * (delta[others[0]] + delta[others[1]]))
+
+        raw_s1 = _chroma(m1 - m0, c1)
+        raw_s2 = _chroma(m2 - m0, c2)
+        bg_s1 = max(0.0, _chroma(bg1 - bg0, c1))
+        bg_s2 = max(0.0, _chroma(bg2 - bg0, c2))
+
+        # Khử phần trôi cân bằng trắng AWB của toàn khung (mặt gần màn hình phải phản xạ trội hơn nền)
+        score1 = raw_s1 - 0.60 * bg_s1
+        score2 = raw_s2 - 0.60 * bg_s2
+        cross_face = float((m1[c1] - m2[c1]) + (m2[c2] - m1[c2]))
+        cross_bg = max(0.0, float((bg1[c1] - bg2[c1]) + (bg2[c2] - bg1[c2])))
+        net_cross = cross_face - 0.60 * cross_bg
+
+        base_luma = max(45.0, float(np.mean(m0)))
+        rel_cross = net_cross / base_luma
+
+        # Kiểm tra phản xạ khuếch tán đều trên 4 vùng da (trán trái/phải, má trái/phải) để loại bỏ đốm chói kính ĐT
+        h_img, w_img = raw_base.shape[:2]
+        top, right, bottom, left = box0
+        bw = max(1, right - left)
+        bh = max(1, bottom - top)
+        sx1 = max(0, int(round(left + bw * 0.20)))
+        sx2 = min(w_img, int(round(right - bw * 0.20)))
+        sy1 = max(0, int(round(top + bh * 0.15)))
+        sy2 = min(h_img, int(round(bottom - bh * 0.20)))
+        mx = (sx1 + sx2) // 2
+        my = (sy1 + sy2) // 2
+        quad_boxes = [
+            (sy1, my, sx1, mx),
+            (sy1, my, mx, sx2),
+            (my, sy2, sx1, mx),
+            (my, sy2, mx, sx2),
+        ]
+        quad_hits = 0
+        for qy1, qy2, qx1, qx2 in quad_boxes:
+            p1 = raw_f1[qy1:qy2, qx1:qx2]
+            p2 = raw_f2[qy1:qy2, qx1:qx2]
+            if p1.size and p2.size:
+                qm1 = p1.reshape(-1, 3).mean(axis=0).astype(np.float64)
+                qm2 = p2.reshape(-1, 3).mean(axis=0).astype(np.float64)
+                q_cross = float((qm1[c1] - qm2[c1]) + (qm2[c2] - qm1[c2])) - 0.60 * cross_bg
+                if q_cross >= 2.0:
+                    quad_hits += 1
+
+        passed = (
+            score1 >= 2.5
+            and score2 >= 2.5
+            and net_cross >= 7.0
+            and rel_cross >= 0.065
+            and quad_hits >= 3
+        )
+        return {
+            "ok": passed,
+            "code": code,
+            "name": name,
+            "class_name": student_class,
+            "distance": dist,
+            "real_prob": real_prob,
+            "colors": [color1, color2],
+            "score1": round(score1, 2),
+            "score2": round(score2, 2),
+            "cross_diff": round(net_cross, 2),
+            "rel_cross": round(rel_cross, 3),
+            "quad_hits": quad_hits,
+            "reason": (
+                "Xác thực phản xạ ánh sáng thành công!"
+                if passed
+                else f"Từ chối (nghi ảnh/màn hình giả): Δ1={score1:.1f}, Δ2={score2:.1f}, Cross={net_cross:.1f}, Rel={rel_cross:.2f}, Vùng={quad_hits}/4."
+            ),
+        }
 
     def check_ekyc_pose(
         self, data_url: str, target_pose: str, mirrored: bool = True
