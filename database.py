@@ -183,6 +183,29 @@ def get_student(code: str) -> dict | None:
     return dict(row) if row else None
 
 
+def append_student_encodings(
+    code: str, new_encodings: List[List[float]], max_samples: int = 12
+) -> int | None:
+    """Bổ sung vector khuôn mặt mới (vd: khi đeo/tháo kính) cho sinh viên hiện có."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT encodings FROM students WHERE code = ?",
+            (code,),
+        ).fetchone()
+        if not row:
+            return None
+        existing = json.loads(row["encodings"])
+        merged = existing + list(new_encodings)
+        if len(merged) > max_samples:
+            # Giữ lại 4 mẫu nền ban đầu + các mẫu bổ sung mới nhất
+            merged = merged[:4] + merged[-(max_samples - 4) :]
+        conn.execute(
+            "UPDATE students SET encodings = ? WHERE code = ?",
+            (json.dumps(merged), code),
+        )
+    return len(merged)
+
+
 def list_students(class_name: str = "") -> List[dict]:
     """Lấy danh sách sinh viên (tùy chọn lọc theo lớp học)."""
     with get_conn() as conn:

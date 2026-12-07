@@ -200,20 +200,18 @@
               <ellipse id="attendOvalRing" cx="160" cy="120" rx="76" ry="102" fill="none" stroke="rgba(255,255,255,0.5)" stroke-width="5" style="transition: stroke 0.2s ease;" />
             </svg>
             <canvas id="overlayAttend" class="overlay"></canvas>
+            <div id="livenessBanner" style="display:none;position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:10;background:rgba(15,23,42,0.84);color:#fff;padding:8px 18px;border-radius:999px;font-size:14px;font-weight:700;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,0.3);"></div>
           </div>
           <div class="controls">
-            <select id="attendClass" onchange="loadTodayLogs()">
+            <select id="attendClass" onchange="resetLiveness(); loadTodayLogs();">
               <option value="">-- Tất cả các lớp --</option>
             </select>
-            <input id="sessionInput" type="text" value="Buổi 1" placeholder="Tên buổi học / Môn học" onchange="loadTodayLogs()" />
+            <input id="sessionInput" type="text" value="Buổi 1" placeholder="Tên buổi học / Môn học" onchange="resetLiveness(); loadTodayLogs();" />
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
               <input id="claheToggle" type="checkbox" checked onchange="updateAutoBrightness(videoAttend)" /> Cân bằng sáng tự động (Tối/Chói + CLAHE)
             </label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-              <input id="flashToggle" type="checkbox" checked /> Xác thực phản xạ sáng (Flash)
-            </label>
-            <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-              <input id="antiSpoofToggle" type="checkbox" /> Chống ảnh giả (AI - tùy chọn)
+              <input id="livenessToggle" type="checkbox" checked onchange="resetLiveness()" /> Chống ảnh giả 3D (Quay đầu trái/phải)
             </label>
             <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
               <input id="mirrorAttend" type="checkbox" checked onchange="setMirror(this.checked)" /> Lật gương (Mirror)
@@ -408,11 +406,6 @@
     </section>
   </div>
 
-  <div id="flashOverlay" style="display:none;position:fixed;inset:0;z-index:9999;align-items:center;justify-content:center;transition:background-color 0.06s linear;">
-    <div id="flashText" style="background:rgba(15,23,42,0.72);color:#fff;padding:16px 28px;border-radius:14px;font-size:18px;font-weight:700;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,0.35);">
-      Đang xác thực phản xạ ánh sáng... Giữ yên mặt
-    </div>
-  </div>
   <div id="toast" class="toast"></div>
 
   <script>
@@ -427,8 +420,6 @@
 
     let stream = null;
     let attending = false;
-    let flashBusy = false;
-    let flashCooldownUntil = 0;
     let mirrorCam = true;
 
     function setMirror(enabled) {
@@ -562,9 +553,8 @@
           hwExposureCaps = tracks[0].getCapabilities() || {};
         }
         document.getElementById("camStatus").textContent = "Camera: Sẵn sàng";
-        // Chạy đo sáng tự động liên tục trên vùng khuôn mặt (tạm dừng khi đang nháy Flash để không chống lại Flash)
+        // Chạy đo sáng tự động liên tục trên vùng khuôn mặt
         setInterval(() => {
-          if (flashBusy) return;
           const activeVid = document.getElementById("tab-register").classList.contains("active")
             ? videoReg
             : videoAttend;
@@ -646,7 +636,7 @@
     function grabFrame(videoEl, skipAutoBright = false) {
       const w = videoEl.videoWidth || 640;
       const h = videoEl.videoHeight || 480;
-      if (!skipAutoBright && !flashBusy) {
+      if (!skipAutoBright) {
         updateAutoBrightness(videoEl);
       }
       captureCanvas.width = w;
@@ -681,22 +671,22 @@
         const h = (bottom - top) * scaleY;
 
         let color = "#ef4444"; // Đỏ: Unknown
-        let label = "Unknown";
+        let line1 = "Unknown";
+        let line2 = "";
         if (r.code) {
+          line1 = `${r.code} - ${r.name}`;
           if (r.wrong_class) {
             color = "#9333ea"; // Tím: Sai lớp học
-            label = `${r.code} - ${r.name} | SAI LỚP (${r.class_name || "Chưa phân lớp"})`;
+            line2 = `SAI LỚP (${r.class_name || "Chưa phân lớp"})`;
           } else if (r.marked) {
             color = "#22c55e"; // Xanh lá: Đã điểm danh thành công
-            label = `${r.code} - ${r.name} | ĐÃ ĐIỂM DANH ✓`;
-          } else if (r.is_spoof) {
-            color = "#dc2626"; // Đỏ đậm: Ảnh/màn hình giả
-            const realPct = r.real_prob !== null && r.real_prob !== undefined ? ` (Real=${Math.round(r.real_prob * 100)}%)` : "";
-            label = `${r.code} - ${r.name} | ẢNH GIẢ / MÀN HÌNH${realPct}`;
+            line2 = "ĐÃ ĐIỂM DANH ✓";
+          } else if (r.liveness && r.liveness.active) {
+            color = r.liveness.flat_warning ? "#dc2626" : "#3b82f6";
+            line2 = r.liveness.instruction;
           } else {
             color = "#f59e0b"; // Cam: Đang xác nhận nhiều frame
-            const realPct = r.real_prob !== null && r.real_prob !== undefined ? ` | Real=${Math.round(r.real_prob * 100)}%` : "";
-            label = `${r.code} - ${r.name} | Đang xác nhận...${realPct}`;
+            line2 = "Đang xác nhận...";
           }
         }
 
@@ -705,136 +695,87 @@
         ctx.strokeRect(x, y, w, h);
 
         ctx.font = "bold 13px Segoe UI, sans-serif";
-        const tw = ctx.measureText(label).width + 12;
+        const w1 = ctx.measureText(line1).width;
+        ctx.font = "600 12px Segoe UI, sans-serif";
+        const w2 = line2 ? ctx.measureText(line2).width : 0;
+        const tw = Math.max(w1, w2) + 14;
+        const boxH = line2 ? 40 : 24;
+        const boxX = Math.max(0, Math.min(x, overlayAttend.width - tw));
+        const boxY = Math.max(0, y - boxH);
+
         ctx.fillStyle = color;
-        ctx.fillRect(x, Math.max(0, y - 24), tw, 24);
+        ctx.fillRect(boxX, boxY, tw, boxH);
         ctx.fillStyle = "#fff";
-        ctx.fillText(label, x + 6, Math.max(16, y - 7));
+        ctx.font = "bold 13px Segoe UI, sans-serif";
+        ctx.fillText(line1, boxX + 7, boxY + 16);
+        if (line2) {
+          ctx.font = "600 12px Segoe UI, sans-serif";
+          ctx.fillText(line2, boxX + 7, boxY + 33);
+        }
       }
+    }
+
+    function setAttendStatus(line1, line2 = "") {
+      const el = document.getElementById("attendStatus");
+      el.textContent = "";
+      const d1 = document.createElement("div");
+      d1.style.fontWeight = "700";
+      d1.textContent = line1;
+      el.appendChild(d1);
+      if (line2) {
+        const d2 = document.createElement("div");
+        d2.style.marginTop = "3px";
+        d2.style.fontWeight = "500";
+        d2.textContent = line2;
+        el.appendChild(d2);
+      }
+    }
+
+    function hideLivenessBanner() {
+      const banner = document.getElementById("livenessBanner");
+      if (banner) {
+        banner.style.display = "none";
+        banner.textContent = "";
+      }
+    }
+
+    function resetLiveness() {
+      hideLivenessBanner();
+      fetch("/api/reset-liveness", { method: "POST" }).catch(() => {});
     }
 
     function toggleAttend() {
       attending = !attending;
       const btn = document.getElementById("btnToggleAttend");
       if (attending) {
+        resetLiveness();
         btn.textContent = "Dừng điểm danh";
         btn.classList.add("btn-danger");
-        document.getElementById("attendStatus").textContent = "Đang quét khuôn mặt...";
+        setAttendStatus("Đang quét khuôn mặt...");
         recognizeLoop();
       } else {
+        resetLiveness();
         btn.textContent = "Bắt đầu điểm danh";
         btn.classList.remove("btn-danger");
         const ctx = overlayAttend.getContext("2d");
         ctx.clearRect(0, 0, overlayAttend.width, overlayAttend.height);
         document.getElementById("attendOvalRing").setAttribute("stroke", "rgba(255,255,255,0.5)");
-        document.getElementById("attendStatus").textContent = "Đã tạm dừng nhận dạng.";
-      }
-    }
-
-    const FLASH_COLORS = [
-      { key: "red", css: "#ff0000", label: "ĐỎ" },
-      { key: "green", css: "#00ff00", label: "XANH LÁ" },
-      { key: "blue", css: "#0044ff", label: "XANH DƯƠNG" }
-    ];
-
-    function sleepMs(ms) {
-      return new Promise(resolve => setTimeout(resolve, ms));
-    }
-
-    async function runFlashLiveness(candidate) {
-      if (flashBusy || !attending) return;
-      flashBusy = true;
-      const overlay = document.getElementById("flashOverlay");
-      const textEl = document.getElementById("flashText");
-      const ring = document.getElementById("attendOvalRing");
-      const statusEl = document.getElementById("attendStatus");
-
-      // Chọn ngẫu nhiên 2 màu tương phản khác nhau mỗi lượt xác thực
-      const shuffled = [...FLASH_COLORS].sort(() => Math.random() - 0.5);
-      const c1 = shuffled[0];
-      const c2 = shuffled[1];
-
-      try {
-        overlay.style.display = "flex";
-        overlay.style.backgroundColor = "#334155";
-        textEl.textContent = `${candidate.code} - ${candidate.name}: Giữ yên mặt (Chuẩn bị)...`;
-        await sleepMs(260);
-        const base_image = grabFrame(videoAttend, true);
-
-        overlay.style.backgroundColor = c1.css;
-        textEl.textContent = `Đang đo phản xạ màu ${c1.label} (1/2)...`;
-        await sleepMs(340);
-        const flash1_image = grabFrame(videoAttend, true);
-
-        overlay.style.backgroundColor = c2.css;
-        textEl.textContent = `Đang đo phản xạ màu ${c2.label} (2/2)...`;
-        await sleepMs(340);
-        const flash2_image = grabFrame(videoAttend, true);
-
-        overlay.style.display = "none";
-        statusEl.textContent = "Đang phân tích phản xạ ánh sáng RGB trên da mặt...";
-
-        const class_name = document.getElementById("attendClass").value.trim();
-        const session = document.getElementById("sessionInput").value.trim() || "Buổi 1";
-        const enhance = document.getElementById("claheToggle").checked;
-        const anti_spoof = document.getElementById("antiSpoofToggle").checked;
-
-        const res = await fetch("/api/verify-flash", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            base_image,
-            flash1_image,
-            flash2_image,
-            colors: [c1.key, c2.key],
-            class_name,
-            session,
-            enhance,
-            anti_spoof
-          })
-        });
-        const rep = await res.json();
-        if (res.ok && rep.ok) {
-          ring.setAttribute("stroke", "#22c55e");
-          statusEl.textContent = `${rep.code} - ${rep.name}: Điểm danh thành công! (Phản xạ sáng: Δ1=${rep.score1}, Δ2=${rep.score2}, Cross=${rep.cross_diff})`;
-          if (rep.new) {
-            showToast(`Điểm danh thành công: ${rep.code} - ${rep.name}`);
-            loadTodayLogs();
-          }
-          flashCooldownUntil = Date.now() + 1200;
-        } else {
-          ring.setAttribute("stroke", "#dc2626");
-          statusEl.textContent = rep.reason || rep.error || "Xác thực phản xạ ánh sáng thất bại (nghi ảnh/màn hình giả).";
-          // Nghỉ 2.5s trước khi thử lại để tránh nháy liên tục khi có ảnh giả trước cam
-          flashCooldownUntil = Date.now() + 2500;
-        }
-      } catch (e) {
-        overlay.style.display = "none";
-        statusEl.textContent = "Lỗi xác thực flash: " + e.message;
-        flashCooldownUntil = Date.now() + 2000;
-      } finally {
-        overlay.style.display = "none";
-        flashBusy = false;
+        setAttendStatus("Đã tạm dừng nhận dạng.");
       }
     }
 
     async function recognizeLoop() {
       if (!attending) return;
-      if (flashBusy) {
-        setTimeout(recognizeLoop, 150);
-        return;
-      }
       const class_name = document.getElementById("attendClass").value.trim();
       const session = document.getElementById("sessionInput").value.trim() || "Buổi 1";
       const enhance = document.getElementById("claheToggle").checked;
-      const anti_spoof = document.getElementById("antiSpoofToggle").checked;
-      const flash_liveness = document.getElementById("flashToggle").checked;
+      const liveness = document.getElementById("livenessToggle").checked;
       try {
         const image = grabFrame(videoAttend);
         const res = await fetch("/api/recognize", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image, class_name, session, enhance, anti_spoof, flash_liveness })
+          body: JSON.stringify({ image, class_name, session, enhance, liveness, mirrored: mirrorCam })
         });
         const data = await res.json();
         if (res.ok && attending) {
@@ -848,40 +789,52 @@
           }
           if (newlyMarked) loadTodayLogs();
           const ring = document.getElementById("attendOvalRing");
+          const banner = document.getElementById("livenessBanner");
           if (data.results.length === 0) {
+            hideLivenessBanner();
             ring.setAttribute("stroke", "rgba(255,255,255,0.5)");
-            document.getElementById("attendStatus").textContent = "Chưa phát hiện khuôn mặt nào.";
+            setAttendStatus("Chưa phát hiện khuôn mặt nào.");
           } else {
             const r = data.results[0];
             if (!r.code) {
+              hideLivenessBanner();
               ring.setAttribute("stroke", "#ef4444");
-              document.getElementById("attendStatus").textContent = "Khuôn mặt chưa đăng ký (Unknown).";
+              setAttendStatus("Khuôn mặt chưa đăng ký (Unknown).");
             } else if (r.wrong_class) {
+              hideLivenessBanner();
               ring.setAttribute("stroke", "#9333ea");
-              document.getElementById("attendStatus").textContent =
-                `${r.code} - ${r.name}: Thuộc lớp "${r.class_name || "Chưa phân lớp"}", không thuộc lớp đang điểm danh "${class_name}".`;
+              setAttendStatus(
+                `${r.code} - ${r.name}`,
+                `Thuộc lớp "${r.class_name || "Chưa phân lớp"}", không thuộc lớp đang điểm danh "${class_name}".`
+              );
             } else if (r.marked) {
+              hideLivenessBanner();
               ring.setAttribute("stroke", "#22c55e");
-              document.getElementById("attendStatus").textContent = `${r.code} - ${r.name}: Đã điểm danh thành công.`;
-            } else if (r.is_spoof) {
-              ring.setAttribute("stroke", "#dc2626");
-              const realPct = r.real_prob !== null && r.real_prob !== undefined ? Math.round(r.real_prob * 100) : 0;
-              document.getElementById("attendStatus").textContent =
-                `${r.code} - ${r.name}: Phát hiện ảnh tĩnh hoặc màn hình điện thoại (Real=${realPct}%) — từ chối điểm danh.`;
-            } else if (r.needs_flash) {
-              ring.setAttribute("stroke", "#f59e0b");
-              if (Date.now() >= flashCooldownUntil) {
-                await runFlashLiveness(r);
+              setAttendStatus(`${r.code} - ${r.name}`, "Đã điểm danh thành công.");
+            } else if (r.liveness && r.liveness.active) {
+              const secLeft = Math.max(0, Math.ceil(r.liveness.remaining_sec || 0));
+              banner.style.display = "block";
+              banner.textContent = secLeft > 0 ? `${r.liveness.instruction} (${secLeft}s)` : r.liveness.instruction;
+              if (r.liveness.flat_warning) {
+                ring.setAttribute("stroke", "#dc2626");
+                banner.style.background = "#dc2626";
+              } else {
+                ring.setAttribute("stroke", "#3b82f6");
+                banner.style.background = "rgba(15,23,42,0.84)";
               }
+              setAttendStatus(`${r.code} - ${r.name}`, r.liveness.instruction);
             } else {
+              hideLivenessBanner();
               ring.setAttribute("stroke", "#f59e0b");
-              document.getElementById("attendStatus").textContent =
-                `${r.code} - ${r.name}: Đang xác nhận khuôn mặt (${r.streak}/${data.confirm_frames})...`;
+              setAttendStatus(
+                `${r.code} - ${r.name}`,
+                `Đang xác nhận khuôn mặt (${r.streak}/${data.confirm_frames})...`
+              );
             }
           }
         }
       } catch (e) {
-        document.getElementById("attendStatus").textContent = "Lỗi kết nối server: " + e.message;
+        setAttendStatus("Lỗi kết nối server: " + e.message);
       }
       if (attending) setTimeout(recognizeLoop, 120);
     }
@@ -1105,9 +1058,43 @@
           <td>${escHtml(s.name)}</td>
           <td>${escHtml(s.class_name || "-")}</td>
           <td><span class="badge">${s.sample_count} ảnh</span></td>
-          <td><button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-code="${escHtml(s.code)}" onclick="removeStudent(this.dataset.code)">Xóa</button></td>
+          <td style="white-space:nowrap;">
+            <button class="btn btn-outline" style="padding:4px 8px;font-size:12px;margin-right:4px;" data-code="${escHtml(s.code)}" data-name="${escHtml(s.name)}" onclick="addGlassesSample(this.dataset.code, this.dataset.name)">+ Mẫu kính</button>
+            <button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" data-code="${escHtml(s.code)}" onclick="removeStudent(this.dataset.code)">Xóa</button>
+          </td>
         </tr>
       `).join("");
+    }
+
+    async function addGlassesSample(code, name) {
+      const ok = confirm(
+        `Hãy ĐEO hoặc THÁO KÍNH và nhìn thẳng vào khung camera bên trái.\nNhấn OK để chụp bổ sung 1 mẫu cho ${code} - ${name}.`
+      );
+      if (!ok) return;
+
+      const statusEl = document.getElementById("regStatus");
+      statusEl.textContent = `Đang chụp và lưu mẫu kính bổ sung cho ${code} - ${name}...`;
+      const img = grabFrame(videoReg);
+      try {
+        const res = await fetch(`/api/students/${encodeURIComponent(code)}/add-samples`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ images: [img] })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          const msg = `Đã bổ sung ${data.added} mẫu cho ${code} - ${name} (Tổng: ${data.total_samples} ảnh).`;
+          statusEl.textContent = msg;
+          showToast(msg);
+          loadStudents();
+        } else {
+          statusEl.textContent = "Lỗi bổ sung mẫu: " + data.error;
+          showToast("Lỗi: " + data.error);
+        }
+      } catch (err) {
+        statusEl.textContent = "Lỗi kết nối: " + err.message;
+        showToast("Lỗi kết nối: " + err.message);
+      }
     }
 
     async function removeStudent(code) {

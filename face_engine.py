@@ -3,9 +3,10 @@
 import base64
 import json
 import os
+import random
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import cv2
 import face_recognition
@@ -25,25 +26,27 @@ class FaceEngine:
         model_config_path: Optional[str] = None,
     ) -> None:
         self.tolerance = tolerance
+        self.glasses_tolerance: float = 0.49
+        self.single_student_glasses_tolerance: float = 0.465
+        self.normal_margin: float = 0.035
+        self.glasses_margin: float = 0.09
         self.model_source = "default"
         self.max_width = max_width
         self.confirm_frames = confirm_frames
 
         self._lock = threading.Lock()
-        self._dnn_lock = threading.Lock()
         self._known_enc: List[np.ndarray] = []
         self._known_info: List[Tuple[str, str, str]] = []
         self._streaks: Dict[Tuple[str, str, str], int] = {}
 
-        # Mô hình Anti-Spoofing ONNX (OpenCV DNN) được train từ Kaggle v2
-        self._spoof_net = None
-        self._spoof_input_size = 128
-        self._spoof_threshold = 0.45
+        # Trạng thái thử thách Active 3D Liveness (quay đầu ngẫu nhiên + há miệng + độ phẳng 2D)
+        self._active_challenge: Optional[dict] = None
+        self.liveness_timeout_sec: float = 12.0
 
         self.load_kaggle_config(model_config_path)
 
     def load_kaggle_config(self, config_path: Optional[str] = None) -> bool:
-        """Tự động nạp ngưỡng tối ưu và model Anti-Spoof ONNX từ model_config.json."""
+        """Tự động nạp ngưỡng tối ưu từ model_config.json."""
         candidates = (
             [config_path]
             if config_path
@@ -57,81 +60,15 @@ class FaceEngine:
                 try:
                     with open(path, "r", encoding="utf-8") as f:
                         cfg = json.load(f)
-                    base_dir = os.path.dirname(path) or "."
-                    loaded_any = False
-
                     thr = cfg.get("best_euclidean_threshold")
                     if isinstance(thr, (int, float)) and 0.25 <= float(thr) <= 0.65:
                         # Giữ khoảng [0.40, 0.42] tối ưu thực tế cho webcam laptop (tránh rớt nhận dạng khi đổi góc nhẹ)
                         self.tolerance = round(min(0.42, max(0.40, float(thr) + 0.03)), 4)
                         self.model_source = path
-                        loaded_any = True
-
-                    spoof_cfg = cfg.get("anti_spoof_model")
-                    if isinstance(spoof_cfg, dict) and spoof_cfg.get("file"):
-                        spoof_path = os.path.join(base_dir, spoof_cfg["file"])
-                        if os.path.isfile(spoof_path):
-                            self._spoof_net = cv2.dnn.readNetFromONNX(spoof_path)
-                            self._spoof_input_size = int(spoof_cfg.get("input_size", 128))
-                            # Ngưỡng kiểm tra ở Pha 1 (mặt nhìn thẳng) trước khi vào thử thách quay đầu 3D
-                            cfg_thr = float(spoof_cfg.get("real_threshold", 0.45))
-                            self._spoof_threshold = round(min(0.45, max(0.30, cfg_thr)), 3)
-                            loaded_any = True
-
-                    if loaded_any:
                         return True
                 except Exception:
                     continue
         return False
-
-    @staticmethod
-    def _softmax_class1(logits: np.ndarray) -> float:
-        """Tính xác suất lớp dương (index=1) bằng softmax ổn định số học."""
-        arr = np.asarray(logits, dtype=np.float64).reshape(-1)
-        if arr.size < 2:
-            return 0.5
-        shifted = arr - np.max(arr)
-        exps = np.exp(shifted)
-        return float(exps[1] / np.sum(exps))
-
-    def _run_spoof_net(self, rgb_patch: np.ndarray) -> float:
-        """Chạy 1 lượt inference anti_spoof_cnn.onnx trên ảnh RGB chưa qua blur/CLAHE."""
-        resized = cv2.resize(
-            rgb_patch,
-            (self._spoof_input_size, self._spoof_input_size),
-            interpolation=cv2.INTER_AREA,
-        )
-        blob = (
-            np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))[np.newaxis, ...]
-        )
-        with self._dnn_lock:
-            self._spoof_net.setInput(blob)
-            logits = self._spoof_net.forward()
-        return self._softmax_class1(logits)
-
-    def _predict_real_prob(
-        self, rgb_img: np.ndarray, face_box: Tuple[int, int, int, int]
-    ) -> Optional[float]:
-        """Dự đoán xác suất khuôn mặt người thật (Real) bằng anti_spoof_cnn.onnx trên ảnh gốc (crop vuông vùng mặt + toàn khung)."""
-        if self._spoof_net is None or rgb_img is None or rgb_img.size == 0:
-            return None
-
-        h, w = rgb_img.shape[:2]
-        top, right, bottom, left = face_box
-        cx = (left + right) / 2.0
-        cy = (top + bottom) / 2.0
-        side = int(round(max(right - left, bottom - top) * 1.7))
-        half = max(16, side // 2)
-        x1 = max(0, int(round(cx)) - half)
-        y1 = max(0, int(round(cy)) - half)
-        x2 = min(w, int(round(cx)) + half)
-        y2 = min(h, int(round(cy)) + half)
-
-        probs = [self._run_spoof_net(rgb_img)]
-        if x2 - x1 >= 24 and y2 - y1 >= 24:
-            probs.append(self._run_spoof_net(rgb_img[y1:y2, x1:x2]))
-        # Lấy trung bình (toàn khung + vùng mặt) để viền điện thoại/màn hình ở khung rộng vẫn kéo điểm spoof xuống
-        return round(sum(probs) / len(probs), 3)
 
     def reload(self) -> int:
         """Nạp lại toàn bộ vector khuôn mặt từ SQLite vào bộ nhớ."""
@@ -302,15 +239,39 @@ class FaceEngine:
         distances = face_recognition.face_distance(known_enc, enc)
         best_idx = int(np.argmin(distances))
         best_dist = float(distances[best_idx])
+        code, name, class_name = known_info[best_idx]
+        other_dists = [
+            float(d) for d, (c, _, _) in zip(distances, known_info) if c != code
+        ]
+
         if best_dist <= self.tolerance:
-            code, name, class_name = known_info[best_idx]
-            # Kiểm tra khoảng cách an toàn (margin) so với sinh viên KHÁC gần nhất để tránh khớp nhầm
-            other_dists = [
-                float(d) for d, (c, _, _) in zip(distances, known_info) if c != code
-            ]
-            if not other_dists or (min(other_dists) - best_dist) >= 0.035:
+            # Tầng 1: Ngưỡng chuẩn kèm kiểm tra margin tối thiểu 0.035 so với SV khác gần nhất
+            if not other_dists or (min(other_dists) - best_dist) >= self.normal_margin:
                 return code, name, class_name, round(best_dist, 3)
+        elif best_dist <= self.glasses_tolerance:
+            # Tầng 2 (vùng đệm kính mắt): chỉ chấp nhận nếu tách biệt rất rõ (>= 0.09) với SV khác
+            if other_dists:
+                if (min(other_dists) - best_dist) >= self.glasses_margin:
+                    return code, name, class_name, round(best_dist, 3)
+            elif best_dist <= self.single_student_glasses_tolerance:
+                return code, name, class_name, round(best_dist, 3)
+
         return None, "Unknown", "", round(best_dist, 3)
+
+    def min_distance_to_student(
+        self, enc: List[float], code: str
+    ) -> Optional[float]:
+        """Tính khoảng cách Euclidean nhỏ nhất từ 1 vector tới các mẫu hiện có của sinh viên `code`."""
+        with self._lock:
+            student_encs = [
+                e for e, info in zip(self._known_enc, self._known_info) if info[0] == code
+            ]
+        if not student_encs:
+            return None
+        dists = face_recognition.face_distance(
+            student_encs, np.array(enc, dtype=np.float64)
+        )
+        return round(float(np.min(dists)), 3)
 
     def find_duplicate_face(
         self, encodings: List[List[float]], exclude_code: str = ""
@@ -361,21 +322,97 @@ class FaceEngine:
                         }
         return best_match
 
+    @staticmethod
+    def _extract_liveness_features(lm: dict) -> dict:
+        """Trích xuất góc quay yaw, điểm neo mặt phẳng và điểm mũi 3D."""
+        chin = lm["chin"]
+        nose_bridge = lm["nose_bridge"]
+        nose_tip = lm["nose_tip"]
+        left_eye = lm["left_eye"]
+        right_eye = lm["right_eye"]
+        left_eyebrow = lm["left_eyebrow"]
+        right_eyebrow = lm["right_eyebrow"]
+
+        nose_x = float(np.mean([p[0] for p in nose_tip]))
+        d_left = max(1.0, nose_x - chin[0][0])
+        d_right = max(1.0, chin[16][0] - nose_x)
+        yaw = float(d_left / d_right)
+
+        anchor_list = (
+            list(left_eye)
+            + list(right_eye)
+            + list(left_eyebrow)
+            + list(right_eyebrow)
+            + [chin[i] for i in (0, 2, 4, 8, 12, 14, 16)]
+        )
+        anchor_pts = np.array(anchor_list, dtype=np.float32)
+        nose_pts = np.array(list(nose_bridge) + list(nose_tip), dtype=np.float32)
+
+        left_eye_c = np.mean(np.array(left_eye, dtype=np.float64), axis=0)
+        right_eye_c = np.mean(np.array(right_eye, dtype=np.float64), axis=0)
+        inter_ocular = float(max(1.0, np.linalg.norm(right_eye_c - left_eye_c)))
+
+        return {
+            "yaw": yaw,
+            "anchor_pts": anchor_pts,
+            "nose_pts": nose_pts,
+            "inter_ocular": inter_ocular,
+        }
+
+    @staticmethod
+    def _compute_3d_parallax(
+        base_anchor: np.ndarray,
+        base_nose: np.ndarray,
+        cur_anchor: np.ndarray,
+        cur_nose: np.ndarray,
+        inter_ocular: float,
+    ) -> float:
+        """Tính độ lệch 3D (parallax) của sống mũi so với phép biến đổi phẳng Homography 2D."""
+        h_mat, _ = cv2.findHomography(base_anchor, cur_anchor, cv2.RANSAC, 3.0)
+        if h_mat is None:
+            m_mat, _ = cv2.estimateAffine2D(base_anchor, cur_anchor, method=cv2.RANSAC)
+            if m_mat is None:
+                return 0.0
+            pred_nose = (base_nose @ m_mat[:, :2].T) + m_mat[:, 2]
+        else:
+            pred_nose = cv2.perspectiveTransform(
+                base_nose.reshape(-1, 1, 2), h_mat
+            ).reshape(-1, 2)
+        return float(
+            np.mean(np.linalg.norm(cur_nose - pred_nose, axis=1))
+            / max(1.0, inter_ocular)
+        )
+
+    @staticmethod
+    def _liveness_action_text(action: str) -> str:
+        labels = {
+            "turn_left": "Quay nhẹ đầu sang TRÁI",
+            "turn_right": "Quay nhẹ đầu sang PHẢI",
+        }
+        return labels.get(action, "Giữ yên khuôn mặt")
+
+    def reset_liveness(self) -> None:
+        """Xóa trạng thái thử thách Active 3D Liveness hiện tại."""
+        with self._lock:
+            self._active_challenge = None
+
     def recognize_frame(
         self,
         rgb_img: np.ndarray,
         session: str,
         class_name: str = "",
-        raw_rgb: Optional[np.ndarray] = None,
-        require_anti_spoof: bool = True,
+        require_liveness: bool = True,
+        mirrored: bool = True,
+        already_marked_codes: Optional[Set[str]] = None,
     ) -> Tuple[List[dict], int, int]:
         """
         Phát hiện và nhận dạng 1 khuôn mặt chính (lớn nhất) trong khung hình.
         - Nếu class_name được chọn và sinh viên thuộc lớp khác -> wrong_class=True.
-        - Nếu require_anti_spoof=True -> kiểm tra Anti-Spoof AI trên ảnh gốc trước khi xác nhận.
+        - Nếu require_liveness=True -> thực hiện thử thách Active 3D (quay đầu ngẫu nhiên + há miệng + kiểm tra 3D parallax).
         """
         locs = face_recognition.face_locations(rgb_img, model="hog")
         results: List[dict] = []
+        now = time.monotonic()
 
         if not locs:
             with self._lock:
@@ -383,10 +420,14 @@ class FaceEngine:
                     k for k in self._streaks if k[0] == class_name and k[1] == session
                 ]:
                     del self._streaks[k]
+                if (
+                    self._active_challenge is not None
+                    and now - self._active_challenge["last_seen"] > 2.5
+                ):
+                    self._active_challenge = None
             h, w = rgb_img.shape[:2]
             return results, w, h
 
-        # Chỉ xử lý 1 khuôn mặt lớn nhất (gần camera nhất) để điểm danh 1 người
         best_box = max(locs, key=lambda b: (b[2] - b[0]) * (b[1] - b[3]))
         encs = face_recognition.face_encodings(rgb_img, known_face_locations=[best_box])
 
@@ -394,28 +435,19 @@ class FaceEngine:
             enc = encs[0]
             top, right, bottom, left = best_box
             code, name, student_class, distance = self._match_encoding(enc)
-            spoof_input = raw_rgb if raw_rgb is not None else rgb_img
-            real_prob = self._predict_real_prob(spoof_input, best_box)
-            is_spoof = bool(
-                require_anti_spoof
-                and real_prob is not None
-                and real_prob < self._spoof_threshold
-            )
-
             confirmed = False
             streak = 0
             wrong_class = bool(
                 code is not None and class_name and student_class != class_name
             )
+            liveness_info: Optional[dict] = None
+            marked_set = already_marked_codes or set()
 
-            if code is not None and not wrong_class:
-                key = (class_name, session, code)
+            if not require_liveness:
                 with self._lock:
-                    if is_spoof:
-                        self._streaks.pop(key, None)
-                        streak = 0
-                        confirmed = False
-                    else:
+                    self._active_challenge = None
+                    if code is not None and not wrong_class:
+                        key = (class_name, session, code)
                         for k in [
                             k
                             for k in self._streaks
@@ -425,6 +457,188 @@ class FaceEngine:
                         streak = self._streaks.get(key, 0) + 1
                         self._streaks[key] = streak
                         confirmed = streak >= self.confirm_frames
+            else:
+                if code is not None and not wrong_class and code in marked_set:
+                    with self._lock:
+                        if (
+                            self._active_challenge is not None
+                            and self._active_challenge["code"] == code
+                        ):
+                            self._active_challenge = None
+                elif not wrong_class:
+                    lms = face_recognition.face_landmarks(
+                        rgb_img, face_locations=[best_box]
+                    )
+                    feats = self._extract_liveness_features(lms[0]) if lms else None
+
+                    with self._lock:
+                        ch = self._active_challenge
+                        if ch is not None and (
+                            ch["class_name"] != class_name
+                            or ch["session"] != session
+                            or (now - ch["created_at"] > self.liveness_timeout_sec)
+                        ):
+                            ch = None
+                            self._active_challenge = None
+
+                        if ch is not None:
+                            if code is not None and code != ch["code"]:
+                                self._active_challenge = None
+                                liveness_info = {
+                                    "active": True,
+                                    "step_index": 0,
+                                    "total_steps": len(ch["steps"]),
+                                    "current_action": "mismatch",
+                                    "instruction": "Phát hiện đổi người trong lúc xác thực!",
+                                    "remaining_sec": 0.0,
+                                    "flat_warning": True,
+                                }
+                            else:
+                                same_dist = float(np.linalg.norm(enc - ch["base_enc"]))
+                                if code != ch["code"] and same_dist > self.tolerance + 0.14:
+                                    ch["mismatch_hits"] += 1
+                                    if ch["mismatch_hits"] > 3:
+                                        self._active_challenge = None
+                                    code = ch["code"]
+                                    name = ch["name"]
+                                    student_class = ch["student_class"]
+                                    rem = max(
+                                        0.0,
+                                        self.liveness_timeout_sec
+                                        - (now - ch["created_at"]),
+                                    )
+                                    act = ch["steps"][ch["step_index"]]
+                                    liveness_info = {
+                                        "active": True,
+                                        "step_index": ch["step_index"],
+                                        "total_steps": len(ch["steps"]),
+                                        "current_action": act,
+                                        "instruction": f"Bước {ch['step_index'] + 1}/{len(ch['steps'])}: {self._liveness_action_text(act)}",
+                                        "remaining_sec": round(rem, 1),
+                                        "flat_warning": False,
+                                    }
+                                else:
+                                    ch["mismatch_hits"] = 0
+                                    ch["last_seen"] = now
+                                    code = ch["code"]
+                                    name = ch["name"]
+                                    student_class = ch["student_class"]
+                                    flat_warning = False
+
+                                    if feats is not None:
+                                        act = ch["steps"][ch["step_index"]]
+                                        step_passed = False
+
+                                        if act in ("turn_left", "turn_right"):
+                                            yaw = feats["yaw"]
+                                            yaw_ok = (
+                                                (yaw < 0.76)
+                                                if mirrored
+                                                else (yaw > 1.32)
+                                            ) if act == "turn_left" else (
+                                                (yaw > 1.32)
+                                                if mirrored
+                                                else (yaw < 0.76)
+                                            )
+                                            yaw_delta_ok = (
+                                                abs(yaw - ch["base_yaw"]) >= 0.20
+                                            )
+                                            parallax = self._compute_3d_parallax(
+                                                ch["base_anchor"],
+                                                ch["base_nose"],
+                                                feats["anchor_pts"],
+                                                feats["nose_pts"],
+                                                feats["inter_ocular"],
+                                            )
+                                            if yaw_ok and yaw_delta_ok:
+                                                if parallax >= 0.045:
+                                                    step_passed = True
+                                                else:
+                                                    ch["flat_hits"] += 1
+                                                    if ch["flat_hits"] >= 3:
+                                                        flat_warning = True
+
+                                        if step_passed:
+                                            ch["step_index"] += 1
+                                            ch["flat_hits"] = 0
+
+                                        if ch["step_index"] >= len(ch["steps"]):
+                                            confirmed = True
+                                            self._active_challenge = None
+                                            liveness_info = {
+                                                "active": False,
+                                                "passed": True,
+                                                "step_index": len(ch["steps"]),
+                                                "total_steps": len(ch["steps"]),
+                                                "current_action": "done",
+                                                "instruction": "Xác thực 3D thành công!",
+                                                "remaining_sec": 0.0,
+                                                "flat_warning": False,
+                                            }
+                                        else:
+                                            next_act = ch["steps"][ch["step_index"]]
+                                            rem = max(
+                                                0.0,
+                                                self.liveness_timeout_sec
+                                                - (now - ch["created_at"]),
+                                            )
+                                            instr = (
+                                                "Phát hiện bề mặt phẳng 2D (nghi ảnh/điện thoại nghiêng)!"
+                                                if flat_warning
+                                                else f"Bước {ch['step_index'] + 1}/{len(ch['steps'])}: {self._liveness_action_text(next_act)}"
+                                            )
+                                            liveness_info = {
+                                                "active": True,
+                                                "step_index": ch["step_index"],
+                                                "total_steps": len(ch["steps"]),
+                                                "current_action": next_act,
+                                                "instruction": instr,
+                                                "remaining_sec": round(rem, 1),
+                                                "flat_warning": flat_warning,
+                                            }
+                        elif code is not None and feats is not None:
+                            is_straight = 0.72 <= feats["yaw"] <= 1.38
+                            if is_straight:
+                                steps = ["turn_left", "turn_right"]
+                                random.shuffle(steps)
+                                ch_new = {
+                                    "code": code,
+                                    "name": name,
+                                    "student_class": student_class,
+                                    "class_name": class_name,
+                                    "session": session,
+                                    "base_enc": enc,
+                                    "base_yaw": feats["yaw"],
+                                    "base_anchor": feats["anchor_pts"],
+                                    "base_nose": feats["nose_pts"],
+                                    "steps": steps,
+                                    "step_index": 0,
+                                    "flat_hits": 0,
+                                    "mismatch_hits": 0,
+                                    "created_at": now,
+                                    "last_seen": now,
+                                }
+                                self._active_challenge = ch_new
+                                first_act = steps[0]
+                                liveness_info = {
+                                    "active": True,
+                                    "step_index": 0,
+                                    "total_steps": len(steps),
+                                    "current_action": first_act,
+                                    "instruction": f"Bước 1/{len(steps)}: {self._liveness_action_text(first_act)}",
+                                    "remaining_sec": self.liveness_timeout_sec,
+                                    "flat_warning": False,
+                                }
+                            else:
+                                liveness_info = {
+                                    "active": True,
+                                    "step_index": 0,
+                                    "total_steps": 2,
+                                    "current_action": "baseline",
+                                    "instruction": "Nhìn THẲNG vào camera để bắt đầu xác thực 3D",
+                                    "remaining_sec": self.liveness_timeout_sec,
+                                    "flat_warning": False,
+                                }
 
             results.append(
                 {
@@ -434,228 +648,14 @@ class FaceEngine:
                     "class_name": student_class,
                     "wrong_class": wrong_class,
                     "distance": distance,
-                    "real_prob": real_prob,
-                    "is_spoof": is_spoof,
                     "streak": streak,
                     "confirmed": confirmed,
+                    "liveness": liveness_info,
                 }
             )
 
         h, w = rgb_img.shape[:2]
         return results, w, h
-
-    @staticmethod
-    def _skin_mean_rgb(
-        raw_rgb: np.ndarray, face_box: Tuple[int, int, int, int]
-    ) -> np.ndarray:
-        """Tính trung bình kênh màu (R, G, B) trên vùng da mặt trung tâm (60% rộng x 65% cao)."""
-        h, w = raw_rgb.shape[:2]
-        top, right, bottom, left = face_box
-        bw = max(1, right - left)
-        bh = max(1, bottom - top)
-        x1 = max(0, int(round(left + bw * 0.20)))
-        x2 = min(w, int(round(right - bw * 0.20)))
-        y1 = max(0, int(round(top + bh * 0.15)))
-        y2 = min(h, int(round(bottom - bh * 0.20)))
-        patch = raw_rgb[y1:y2, x1:x2]
-        if patch.size == 0:
-            patch = raw_rgb[max(0, top) : min(h, bottom), max(0, left) : min(w, right)]
-        return patch.reshape(-1, 3).mean(axis=0).astype(np.float64)
-
-    @staticmethod
-    def _border_mean_rgb(
-        raw_rgb: np.ndarray, face_box: Tuple[int, int, int, int]
-    ) -> np.ndarray:
-        """Tính trung bình (R, G, B) vùng nền xung quanh ngoài khung mặt để khử trôi AWB của webcam."""
-        h, w = raw_rgb.shape[:2]
-        top, right, bottom, left = face_box
-        mask = np.ones((h, w), dtype=bool)
-        pad_x = max(10, int((right - left) * 0.25))
-        pad_y = max(10, int((bottom - top) * 0.25))
-        y1 = max(0, top - pad_y)
-        y2 = min(h, bottom + pad_y)
-        x1 = max(0, left - pad_x)
-        x2 = min(w, right + pad_x)
-        mask[y1:y2, x1:x2] = False
-        bg_pixels = raw_rgb[mask]
-        if bg_pixels.size == 0:
-            return np.zeros(3, dtype=np.float64)
-        return bg_pixels.reshape(-1, 3).mean(axis=0).astype(np.float64)
-
-    def verify_flash_liveness(
-        self,
-        base_data_url: str,
-        flash1_data_url: str,
-        flash2_data_url: str,
-        color1: str,
-        color2: str,
-        class_name: str = "",
-        enhance_light: bool = True,
-        require_anti_spoof: bool = True,
-    ) -> dict:
-        """
-        Xác thực người thật kết hợp 2 tầng:
-        1) Phản xạ ánh sáng màn hình có khử trôi AWB nền (Inverse-Square Law: mặt gần màn hình phản xạ mạnh hơn nền)
-           + kiểm tra tỉ số tương đối trên độ sáng nền của mặt (chặn màn hình điện thoại tự phát sáng & kính phản gương).
-        2) Kết hợp Anti-Spoof AI (anti_spoof_cnn.onnx) trên khung base gốc (nếu require_anti_spoof=True).
-        """
-        color_to_idx = {"red": 0, "green": 1, "blue": 2}
-        if color1 not in color_to_idx or color2 not in color_to_idx or color1 == color2:
-            raise ValueError("Cặp màu flash không hợp lệ (cần 2 màu khác nhau trong red/green/blue).")
-
-        c1 = color_to_idx[color1]
-        c2 = color_to_idx[color2]
-
-        raw_base, proc_base = self.decode_base64_pair(base_data_url, enhance_light=enhance_light)
-        raw_f1, proc_f1 = self.decode_base64_pair(flash1_data_url, enhance_light=enhance_light)
-        raw_f2, proc_f2 = self.decode_base64_pair(flash2_data_url, enhance_light=enhance_light)
-
-        def _largest_face(img_rgb: np.ndarray):
-            locs = face_recognition.face_locations(img_rgb, model="hog")
-            if not locs:
-                return None
-            return max(locs, key=lambda b: (b[2] - b[0]) * (b[1] - b[3]))
-
-        box0 = _largest_face(proc_base)
-        if not box0:
-            return {
-                "ok": False,
-                "reason": "Không thấy rõ khuôn mặt trong khung Oval ở bước chuẩn bị. Hãy nhìn thẳng vào giữa khung.",
-            }
-        # Khi đèn màu Đỏ/Xanh chiếu mạnh, HOG có thể bỏ sót 1 frame màu -> dùng lại box0 nếu đã bắt chuẩn mặt ở base
-        box1 = _largest_face(proc_f1) or box0
-        box2 = _largest_face(proc_f2) or box0
-
-        # Kiểm tra độ ổn định vị trí mặt giữa 3 frame (tránh giật/tráo khung hình)
-        fw0 = max(1.0, float(box0[1] - box0[3]))
-        cx0 = (box0[3] + box0[1]) / 2.0
-        cy0 = (box0[0] + box0[2]) / 2.0
-        for bx in (box1, box2):
-            cx = (bx[3] + bx[1]) / 2.0
-            cy = (bx[0] + bx[2]) / 2.0
-            if abs(cx - cx0) / fw0 > 0.25 or abs(cy - cy0) / fw0 > 0.25:
-                return {
-                    "ok": False,
-                    "reason": "Khuôn mặt dịch chuyển quá mạnh lúc nháy sáng. Hãy giữ yên đầu khoảng 1 giây.",
-                }
-
-        encs0 = face_recognition.face_encodings(proc_base, known_face_locations=[box0])
-        if not encs0:
-            return {"ok": False, "reason": "Không trích xuất được đặc trưng khuôn mặt."}
-
-        code, name, student_class, dist = self._match_encoding(encs0[0])
-        if code is None:
-            return {"ok": False, "reason": "Khuôn mặt chưa đăng ký (Unknown)."}
-        if class_name and student_class != class_name:
-            return {
-                "ok": False,
-                "wrong_class": True,
-                "code": code,
-                "name": name,
-                "class_name": student_class,
-                "reason": f"{code} - {name} thuộc lớp '{student_class or 'Chưa phân lớp'}', không thuộc lớp '{class_name}'.",
-            }
-
-        # Tầng 1: Kiểm tra Anti-Spoof AI trên ảnh base gốc (dùng ngưỡng mềm 0.35 khi đã có Flash đi kèm)
-        real_prob = self._predict_real_prob(raw_base, box0)
-        flash_ai_thr = min(0.35, self._spoof_threshold)
-        if (
-            require_anti_spoof
-            and real_prob is not None
-            and real_prob < flash_ai_thr
-        ):
-            return {
-                "ok": False,
-                "is_spoof": True,
-                "code": code,
-                "name": name,
-                "class_name": student_class,
-                "real_prob": real_prob,
-                "reason": f"Anti-Spoof AI phát hiện ảnh/màn hình giả (Real={round(real_prob * 100)}%) — từ chối điểm danh.",
-            }
-
-        # Tầng 2: Tính trung bình RGB vùng da mặt & vùng nền trên ảnh RAW (chưa CLAHE) tại 3 thời điểm
-        m0 = self._skin_mean_rgb(raw_base, box0)
-        m1 = self._skin_mean_rgb(raw_f1, box1)
-        m2 = self._skin_mean_rgb(raw_f2, box2)
-
-        bg0 = self._border_mean_rgb(raw_base, box0)
-        bg1 = self._border_mean_rgb(raw_f1, box1)
-        bg2 = self._border_mean_rgb(raw_f2, box2)
-
-        def _chroma(delta: np.ndarray, ch: int) -> float:
-            others = [j for j in range(3) if j != ch]
-            return float(delta[ch] - 0.5 * (delta[others[0]] + delta[others[1]]))
-
-        raw_s1 = _chroma(m1 - m0, c1)
-        raw_s2 = _chroma(m2 - m0, c2)
-        bg_s1 = max(0.0, _chroma(bg1 - bg0, c1))
-        bg_s2 = max(0.0, _chroma(bg2 - bg0, c2))
-
-        # Khử phần trôi cân bằng trắng AWB của toàn khung (mặt gần màn hình phải phản xạ trội hơn nền)
-        score1 = raw_s1 - 0.60 * bg_s1
-        score2 = raw_s2 - 0.60 * bg_s2
-        cross_face = float((m1[c1] - m2[c1]) + (m2[c2] - m1[c2]))
-        cross_bg = max(0.0, float((bg1[c1] - bg2[c1]) + (bg2[c2] - bg1[c2])))
-        net_cross = cross_face - 0.60 * cross_bg
-
-        base_luma = max(45.0, float(np.mean(m0)))
-        rel_cross = net_cross / base_luma
-
-        # Kiểm tra phản xạ khuếch tán đều trên 4 vùng da (trán trái/phải, má trái/phải) để loại bỏ đốm chói kính ĐT
-        h_img, w_img = raw_base.shape[:2]
-        top, right, bottom, left = box0
-        bw = max(1, right - left)
-        bh = max(1, bottom - top)
-        sx1 = max(0, int(round(left + bw * 0.20)))
-        sx2 = min(w_img, int(round(right - bw * 0.20)))
-        sy1 = max(0, int(round(top + bh * 0.15)))
-        sy2 = min(h_img, int(round(bottom - bh * 0.20)))
-        mx = (sx1 + sx2) // 2
-        my = (sy1 + sy2) // 2
-        quad_boxes = [
-            (sy1, my, sx1, mx),
-            (sy1, my, mx, sx2),
-            (my, sy2, sx1, mx),
-            (my, sy2, mx, sx2),
-        ]
-        quad_hits = 0
-        for qy1, qy2, qx1, qx2 in quad_boxes:
-            p1 = raw_f1[qy1:qy2, qx1:qx2]
-            p2 = raw_f2[qy1:qy2, qx1:qx2]
-            if p1.size and p2.size:
-                qm1 = p1.reshape(-1, 3).mean(axis=0).astype(np.float64)
-                qm2 = p2.reshape(-1, 3).mean(axis=0).astype(np.float64)
-                q_cross = float((qm1[c1] - qm2[c1]) + (qm2[c2] - qm1[c2])) - 0.60 * cross_bg
-                if q_cross >= 2.0:
-                    quad_hits += 1
-
-        passed = (
-            score1 >= 2.5
-            and score2 >= 2.5
-            and net_cross >= 7.0
-            and rel_cross >= 0.065
-            and quad_hits >= 3
-        )
-        return {
-            "ok": passed,
-            "code": code,
-            "name": name,
-            "class_name": student_class,
-            "distance": dist,
-            "real_prob": real_prob,
-            "colors": [color1, color2],
-            "score1": round(score1, 2),
-            "score2": round(score2, 2),
-            "cross_diff": round(net_cross, 2),
-            "rel_cross": round(rel_cross, 3),
-            "quad_hits": quad_hits,
-            "reason": (
-                "Xác thực phản xạ ánh sáng thành công!"
-                if passed
-                else f"Từ chối (nghi ảnh/màn hình giả): Δ1={score1:.1f}, Δ2={score2:.1f}, Cross={net_cross:.1f}, Rel={rel_cross:.2f}, Vùng={quad_hits}/4."
-            ),
-        }
 
     def check_ekyc_pose(
         self, data_url: str, target_pose: str, mirrored: bool = True

@@ -14,6 +14,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 from database import (
     add_class,
+    append_student_encodings,
     class_exists,
     clear_attendance_logs,
     delete_class,
@@ -179,6 +180,75 @@ def api_delete_student(code: str):
     return jsonify(ok=True)
 
 
+@app.post("/api/students/<code>/add-samples")
+def api_add_student_samples(code: str):
+    """Bổ sung ảnh mẫu (ví dụ trạng thái đeo kính / tháo kính / đổi gọng) cho sinh viên đã đăng ký."""
+    code = code.strip()
+    existing = get_student(code)
+    if not existing:
+        return jsonify(error="Không tìm thấy sinh viên."), 404
+
+    data = request.get_json(silent=True) or {}
+    images = data.get("images") or []
+    if not isinstance(images, list) or len(images) == 0:
+        return jsonify(error="Không có ảnh bổ sung nào được gửi lên."), 400
+
+    encodings = []
+    for im in images:
+        try:
+            rgb = engine.decode_base64_image(im, enhance_light=True)
+            enc = engine.extract_single_encoding(rgb)
+            if enc is not None:
+                encodings.append(enc)
+        except Exception:
+            continue
+
+    if len(encodings) < 1:
+        return (
+            jsonify(
+                error="Không phát hiện khuôn mặt rõ ràng trong ảnh bổ sung."
+            ),
+            400,
+        )
+
+    dup = engine.find_duplicate_face(encodings, exclude_code=code)
+    if dup is not None:
+        return (
+            jsonify(
+                error=(
+                    f"Khuôn mặt trong ảnh trùng với MSSV khác: {dup['code']} "
+                    f"({dup['name']}, d={dup['distance']})."
+                )
+            ),
+            409,
+        )
+
+    self_dists = [
+        d
+        for d in (engine.min_distance_to_student(e, code) for e in encodings)
+        if d is not None
+    ]
+    if self_dists and min(self_dists) > 0.58:
+        return (
+            jsonify(
+                error=(
+                    f"Khuôn mặt trong ảnh bổ sung quá khác so với sinh viên {code} "
+                    f"(d={min(self_dists)}). Vui lòng nhìn thẳng vào camera và thử lại."
+                )
+            ),
+            400,
+        )
+
+    total_samples = append_student_encodings(code, encodings)
+    total_vectors = engine.reload()
+    return jsonify(
+        ok=True,
+        added=len(encodings),
+        total_samples=total_samples,
+        total_vectors=total_vectors,
+    )
+
+
 @app.post("/api/recognize")
 def api_recognize():
     data = request.get_json(silent=True) or {}
@@ -186,96 +256,59 @@ def api_recognize():
     class_name = str(data.get("class_name", "")).strip()
     session = str(data.get("session", "Buổi 1")).strip() or "Buổi 1"
     enhance = bool(data.get("enhance", True))
-    anti_spoof = bool(data.get("anti_spoof", False))
-    flash_liveness = bool(data.get("flash_liveness", True))
+    liveness = bool(data.get("liveness", True))
+    mirrored = bool(data.get("mirrored", True))
 
     if not image_data:
         return jsonify(error="Thiếu dữ liệu ảnh."), 400
 
     try:
-        raw_rgb, rgb = engine.decode_base64_pair(image_data, enhance_light=enhance)
+        rgb = engine.decode_base64_image(image_data, enhance_light=enhance)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
 
+    today = datetime.now().strftime("%Y-%m-%d")
+    marked_codes = {
+        row["code"]
+        for row in get_attendance_logs(
+            day=today, session=session, class_name=class_name
+        )
+    }
     results, width, height = engine.recognize_frame(
         rgb,
         session=session,
         class_name=class_name,
-        raw_rgb=raw_rgb,
-        # Khi bật Flash, để /api/verify-flash kiểm tra gộp Anti-Spoof + Flash tránh báo giả chập chờn ở vòng quét nhanh
-        require_anti_spoof=anti_spoof and not flash_liveness,
+        require_liveness=liveness,
+        mirrored=mirrored,
+        already_marked_codes=marked_codes,
     )
     for item in results:
         item["new"] = False
         item["marked"] = False
-        item["needs_flash"] = False
         if item["code"] is not None and not item["wrong_class"]:
             target_class = class_name or item["class_name"]
             if is_attendance_marked(item["code"], session, class_name=target_class):
                 item["marked"] = True
-            elif not item["is_spoof"]:
-                if flash_liveness:
-                    # Chỉ cần nhận ra ổn định 1 frame -> yêu cầu trình duyệt nháy Flash xác thực ánh sáng
-                    item["needs_flash"] = True
-                elif item["confirmed"]:
-                    item["new"] = mark_attendance(
-                        item["code"], item["name"], target_class, session
-                    )
-                    item["marked"] = True
+            elif item["confirmed"]:
+                item["new"] = mark_attendance(
+                    item["code"], item["name"], target_class, session
+                )
+                item["marked"] = True
 
     return jsonify(
         results=results,
         w=width,
         h=height,
-        anti_spoof=anti_spoof,
-        flash_liveness=flash_liveness,
+        liveness=liveness,
         confirm_frames=engine.confirm_frames,
     )
 
 
-@app.post("/api/verify-flash")
-def api_verify_flash():
-    """Xác thực phản xạ ánh sáng màn hình (Screen Flash Reflection) và ghi điểm danh nếu đạt."""
-    data = request.get_json(silent=True) or {}
-    base_image = data.get("base_image")
-    flash1_image = data.get("flash1_image")
-    flash2_image = data.get("flash2_image")
-    colors = data.get("colors") or []
-    class_name = str(data.get("class_name", "")).strip()
-    session = str(data.get("session", "Buổi 1")).strip() or "Buổi 1"
-    enhance = bool(data.get("enhance", True))
-    anti_spoof = bool(data.get("anti_spoof", False))
-
-    if not (base_image and flash1_image and flash2_image) or len(colors) != 2:
-        return jsonify(ok=False, error="Thiếu dữ liệu 3 khung hình hoặc cặp màu flash."), 400
-
-    try:
-        report = engine.verify_flash_liveness(
-            base_data_url=base_image,
-            flash1_data_url=flash1_image,
-            flash2_data_url=flash2_image,
-            color1=str(colors[0]),
-            color2=str(colors[1]),
-            class_name=class_name,
-            enhance_light=enhance,
-            require_anti_spoof=anti_spoof,
-        )
-    except ValueError as exc:
-        return jsonify(ok=False, error=str(exc)), 400
-
-    report["new"] = False
-    report["marked"] = False
-    if report.get("ok") and report.get("code"):
-        target_class = class_name or report.get("class_name", "")
-        if is_attendance_marked(report["code"], session, class_name=target_class):
-            report["marked"] = True
-        else:
-            report["new"] = mark_attendance(
-                report["code"], report["name"], target_class, session
-            )
-            report["marked"] = True
-
-    return jsonify(report)
+@app.post("/api/reset-liveness")
+def api_reset_liveness():
+    """Đặt lại trạng thái thử thách Active 3D Liveness hiện tại."""
+    engine.reset_liveness()
+    return jsonify(ok=True)
 
 
 @app.post("/api/inspect-image")
